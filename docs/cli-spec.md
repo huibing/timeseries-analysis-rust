@@ -1,0 +1,220 @@
+# `tsa` 命令行契约
+
+所有输出都是 JSON 信封（`--format table|csv|ndjson` 时改为对应渲染，但错误仍然是 JSON）：
+
+```json
+{"ok":true,"schemaVersion":"1.0","command":"<name>","data":{...},"meta":{...}}
+{"ok":false,"schemaVersion":"1.0","error":{"code":"...","message":"...","hint":"...","details":{...}}}
+```
+
+- `meta` = 命令自带的 `{file, format}`（`formats` / `schema` 没有这两项）+ 最后追加的 `elapsedMs`。
+- 字段顺序即下表顺序，序列化时不会重排。
+- 数字按 ECMAScript `Number::toString` 规则输出；非有限值输出 `null`。
+- `--out <path>` 把信封写进文件，stdout 保持为空。
+- `--quiet` 抑制 stderr 的一行提示（提示内容与 `error.hint` 相同）。
+- 退出码见 [README](../README.md#输出契约)。
+
+## 通用参数解析规则
+
+1. 第一个不以 `-` 开头的 token 是命令；未知命令报 `E_USAGE` 并给出最接近的命令名。
+2. 选项支持 `--name value`、`--name=value`、短别名 `-s`；`--` 之后全部按位置参数处理。
+3. `--no-xxx` 只在 `xxx` 是布尔选项时表示取反；否则按未知选项处理。
+4. 未知选项报 `E_USAGE`，`hint` 里给出最接近的选项名。
+5. 枚举选项的非法值报 `E_USAGE`，`hint` 里列出合法值。
+
+## 全局选项
+
+| 选项 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `--format` | `json\|table\|csv\|ndjson` | `json` | 输出格式；`csv` 仅 `read` 支持 |
+| `--pretty` | bool | `false` | JSON 两空格缩进 |
+| `--out` | string | – | 写入文件而不是 stdout |
+| `--quiet` | bool | `false` | 抑制 stderr 提示 |
+| `--absolute` | bool | `false` | 额外输出 ISO-8601 绝对时间 |
+| `--time-column` | string | – | CSV 时间列（列名或 0 基序号） |
+| `--delimiter` | string | – | CSV 分隔符（默认自动探测） |
+| `--header` | bool | `true` | CSV 首行是否表头（`--no-header` 关闭） |
+| `--engine` | string | `js` | MDF4 解析引擎身份：`js` 或 `rust` |
+
+`--start` / `--end` 接受秒数（`3`、`1.5`）或 ISO-8601（`2026-01-02T03:04:05Z`；只有日期时按 UTC，
+无时区时按本地时区）。
+
+## `formats`
+
+```
+tsa formats
+```
+
+```json
+{"formats":[{"id":"mdf4","displayName":"ASAM MDF4","extensions":[".mf4",".mdf"],
+  "capabilities":{"units":true,"absoluteTime":true,"multipleTimeAxes":true,"lazyRead":true,"compressed":true},
+  "experimental":false}]}
+```
+
+`data.formats` 按适配器注册顺序：`mdf4`、`mdf4-rust`、`csv`。
+
+## `inspect`
+
+```
+tsa inspect <file> [--signals]
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `file` | `{path, name, format, formatVersion, sizeBytes, startTime, formatName}` |
+| `timeAxis` | 样本数最多的 group 的时间轴 |
+| `counts` | `{dataGroups, channelGroups, channels, signals, timeChannels, samples}` |
+| `groups[]` | `{index, name, channels, samples, timeChannel, tStart, tEnd, timeAxis}` |
+| `signals[]` | `role=signal` 的通道名（默认截断到 50 条） |
+| `signalsTotal` / `signalsTruncated` | 截断信息 |
+| `hint` | 下一步建议 |
+
+`timeAxis` = `{start, end, duration, samples, unit, tick, monotonic}`；
+`tick` = `{nominal, median, mean, min, max, jitterRatio, regularity}`，`regularity ∈ {uniform, jittered, irregular}`。
+
+## `signals`
+
+```
+tsa signals <file> [--filter <glob>] [--limit 200] [--offset 0] [--sort name|samples|tstart|unit] [--no-stats]
+```
+
+```json
+{"file":{...},"total":5,"returned":5,"offset":0,"limit":200,
+ "signals":[{"name":"VehicleSpeed","path":"group0.VehicleSpeed","unit":"km/h","dtype":"float64",
+   "role":"signal","numeric":true,"samples":10000,"tStart":0,"tEnd":9.999,"group":0,
+   "timeChannel":"time","comment":null,"min":49.9,"max":87.5,"mean":59.5}]}
+```
+
+- 排序：先按 `--sort` 字段，再按名称的 `localeCompare`（大小写不敏感）。
+- `tStart` / `tEnd` 来自该通道所在 group 的时间轴；`--no-stats` 时 `min/max/mean` 为 `null`。
+- `--filter` 是大小写不敏感的通配符（`*`、`?`），同时匹配名称与全路径。
+
+## `describe`
+
+```
+tsa describe <file> --signal <name> [--start s] [--end s] [--max-points 0]
+```
+
+```json
+{"file":{...},
+ "signal":{"name":...,"path":...,"unit":...,"dtype":...,"role":...,"numeric":true,"samples":10000,
+   "tStart":null,"tEnd":null,"group":0,"timeChannel":"time","comment":null,"min":...,"max":...,"mean":...},
+ "range":{"start":0,"end":9.999,"duration":9.999},
+ "timeAxis":{"start":0,"end":9.999,"duration":9.999,"samples":10000,"unit":"s","tick":{...},
+   "monotonic":true,"duplicateTimestamps":0,"gaps":[],"gapsTotal":0,"gapsTruncated":false},
+ "stats":{...同 stats 命令的统计字段...},
+ "quality":{"nanRatio":0,"constantRatio":0,"longestConstantRun":null}}
+```
+
+缺口对象：`{tStart, tEnd, duration, missingSamples}`，最多 20 个（`gapsTruncated` 标记是否被截断）。
+
+## `read`
+
+```
+tsa read <file> --signal <name> [--start s] [--end s] [--max-points 2000] [--method minmax|lttb|stride|none]
+```
+
+```json
+{"file":{...},"signal":"VehicleSpeed","path":"group0.VehicleSpeed","unit":"km/h",
+ "range":{"start":0,"end":9.999},"total":10000,"returned":2000,"decimated":true,"method":"minmax",
+ "points":[[0,50.015],[0.001,50.048]]}
+```
+
+- `total` = 时间窗内的样本数；`returned` = 实际返回点数。
+- `decimated=false` 时 `method` 为 `"none"`。
+- `--absolute` 且文件有起始时间时，末尾追加 `startIso` / `endIso`。
+- `--format csv` 输出 `t,value` 两列，数字用 ECMAScript 规则；`--format ndjson` 每行一个点对象。
+
+## `stats`
+
+```
+tsa stats <file> --signal <name> [--start s] [--end s]
+```
+
+```json
+{"file":{...},"signal":"VehicleSpeed","path":"...","unit":"km/h","range":{"start":0,"end":9.999},
+ "count":10000,"valid":10000,"nan":0,"min":49.9,"max":87.5,"mean":59.5,"std":5.8,"rms":59.8,
+ "median":62.5,"percentiles":{"p01":..,"p05":..,"p25":..,"p50":..,"p75":..,"p95":..,"p99":..},
+ "first":50.015,"last":64.99,"slope":1.76,"integral":594.96,"zeroCrossings":1,"missing":0}
+```
+
+`missing` = 时间窗内样本数 − 实际参与计算的样本数（文件末尾缺样时为非 0）。
+
+## `detect`
+
+```
+tsa detect <file> --signal <name> [--detectors step,spike,gap,flatline[,oscillation]]
+             [--sensitivity low|medium|high] [--threshold k] [--window N]
+             [--min-duration s] [--gap-factor 5] [--max-events 200] [--start s] [--end s]
+```
+
+```json
+{"file":{...},"signal":"VehicleSpeed","path":"...","unit":"km/h",
+ "range":{"start":0,"end":9.999,"samples":10000},
+ "params":{"detectors":["step","spike","gap","flatline"],"sensitivity":"medium","threshold":6,
+   "window":51,"minDuration":0.05,"gapFactor":5,"maxEvents":200},
+ "events":[{"type":"step","tStart":3,"tEnd":3,"delta":10.02,"deltaRatio":0.19,"direction":"up",
+   "score":141.07,"details":{"before":51.49,"after":61.52}}],
+ "trend":{"slope":1.76,"r2":0.75,"totalChange":17.6,"direction":"up"},
+ "oscillation":null,
+ "summary":{"total":2,"byType":{"step":1,"spike":1}},
+ "truncated":false}
+```
+
+事件按 `(tStart, type)` 升序；`summary.total` 是截断前的总数。各类型字段：
+
+| 类型 | 专有字段 |
+| --- | --- |
+| `step` | `delta`, `deltaRatio`, `direction`, `details{before, after}` |
+| `spike` | `value`, `residual`, `direction` |
+| `gap` | `duration`, `missingSamples` |
+| `flatline` | `duration`, `value` |
+| `oscillation` | 不产生事件，只填充 `data.oscillation` = `{zeroCrossings, dominantPeriod, amplitude}` |
+
+## `schema`
+
+```
+tsa schema
+```
+
+```json
+{"schemaVersion":"1.0","tool":{"name":"tsa","version":"0.1.0"},
+ "globalOptions":[...],"commands":[...],"errorCodes":[...],"formats":[...],"extensions":[...]}
+```
+
+`commands` 只有兼容的 8 个命令；Rust 新增的 `write` 放在 `extensions` 里，保持
+`commands` 与 TS 版逐字节一致。
+
+> 已知差异：TS 版执行 `tsa schema --format table` 会抛 `TypeError`（`E_INTERNAL` / exit 1），
+> Rust 版改为正常渲染表格。
+
+## 渲染格式
+
+| `--format` | 说明 |
+| --- | --- |
+| `json` | 默认，完整信封（含 `meta`） |
+| `table` | 每命令一套列对齐文本；错误仍然输出 JSON 信封 + stderr 提示 |
+| `csv` | 仅 `read`：`t,value` 两列 |
+| `ndjson` | 每行一个 JSON 对象；`read` 是点对象，其余命令是记录对象 |
+
+`table` / `ndjson` 对 8 个命令都可用；`csv` 只对 `read` 可用，其余命令报 `E_USAGE`。
+
+## `write`（Rust 扩展）
+
+```
+tsa write <file> <output.mf4> [--signal <name>] [--start s] [--end s]
+          [--max-points 0] [--compression 0..9] [--group data] [--comment <text>]
+```
+
+```json
+{"file":{...},
+ "output":{"path":"C:\\abs\\out.mf4","name":"out.mf4","format":"mdf4","formatVersion":"4.10",
+   "sizeBytes":98952,"group":"data","compression":6,"samples":10000,
+   "channels":[{"name":"VehicleSpeed","path":"group0.VehicleSpeed","unit":"km/h","samples":10000}]},
+ "range":{"start":0,"end":9.999},"decimated":false,"method":"none"}
+```
+
+- 输出固定单 DG / 单 CG：`time`（f64，单位 s）为 master，其后是被写通道（f64）。
+- 无 `--signal` 时写「样本数最多的 group」内全部数值通道；多通道必须共享同一时间轴。
+- `--max-points N` 用等间隔取样（保留首尾）并令 `method="stride"`。
+- 生成的 MDF4 版本号 4.10，可被本工具与 TS 版直接读回。

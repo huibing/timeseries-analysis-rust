@@ -1,0 +1,120 @@
+//! `--help` / 无参数时的帮助文本。
+
+use crate::cli::args::{global_options, OptionSpec};
+use crate::cli::commands::commands;
+
+pub const TOOL_NAME: &str = "tsa";
+pub const TOOL_VERSION: &str = "0.1.0";
+
+fn pad_end(text: &str, width: usize) -> String {
+    let mut result = text.to_string();
+    let length = text.chars().count();
+    for _ in length..width {
+        result.push(' ');
+    }
+    result
+}
+
+fn option_line(option: &OptionSpec) -> String {
+    let flag = match option.alias {
+        Some(alias) => format!("-{alias}, --{}", option.name),
+        None => format!("    --{}", option.name),
+    };
+    let ty = match option.ty {
+        crate::cli::args::OptionType::Enum => format!("<{}>", option.values.join("|")),
+        crate::cli::args::OptionType::Bool => String::new(),
+        other => format!("<{}>", other.as_str()),
+    };
+    let default = match option.default {
+        Some(value) => format!(" (default: {})", value.to_display()),
+        None => String::new(),
+    };
+    let head = format!("{flag} {ty}");
+    let head = head.trim();
+    format!("  {}{}{}", pad_end(head, 34), option.description, default)
+}
+
+pub fn global_help() -> String {
+    let mut lines: Vec<String> = vec![
+        format!("tsa {TOOL_VERSION} — 时间序列分析 CLI（面向 AI agent）"),
+        String::new(),
+        "USAGE".to_string(),
+        "  tsa <command> [file] [options]".to_string(),
+        String::new(),
+        "COMMANDS".to_string(),
+    ];
+    for command in commands() {
+        lines.push(format!(
+            "  {}{}",
+            pad_end(command.name, 10),
+            command.summary
+        ));
+    }
+    lines.push(String::new());
+    lines.push("GLOBAL OPTIONS".to_string());
+    for option in global_options() {
+        if option.name == "help" || option.name == "version" {
+            continue;
+        }
+        lines.push(option_line(&option));
+    }
+    lines.push(String::new());
+    lines.push("EXAMPLES".to_string());
+    lines.push("  tsa inspect run.mf4".to_string());
+    lines.push("  tsa signals run.mf4 --filter \"*Temp*\"".to_string());
+    lines.push("  tsa detect run.mf4 -s VehicleSpeed --sensitivity high".to_string());
+    lines.push("  tsa schema                       # machine-readable command spec".to_string());
+    let extensions = crate::cli::commands::extension_commands();
+    if !extensions.is_empty() {
+        lines.push(String::new());
+        lines.push("EXTENSIONS (Rust 版新增，不属于兼容契约)".to_string());
+        for command in extensions {
+            lines.push(format!(
+                "  {}{}",
+                pad_end(command.name, 10),
+                command.summary
+            ));
+        }
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+pub fn command_help(command: &crate::cli::args::CommandSpec) -> String {
+    let mut lines: Vec<String> = vec![
+        format!("tsa {}", command.usage),
+        String::new(),
+        command.summary.to_string(),
+        String::new(),
+    ];
+    if !command.args.is_empty() {
+        lines.push("ARGUMENTS".to_string());
+        for arg in &command.args {
+            let required = if arg.required { " (required)" } else { "" };
+            lines.push(format!(
+                "  {}{}{}",
+                pad_end(arg.name, 12),
+                arg.description,
+                required
+            ));
+        }
+        lines.push(String::new());
+    }
+    lines.push("OPTIONS".to_string());
+    for option in &command.options {
+        lines.push(option_line(option));
+    }
+    for option in global_options() {
+        if option.name == "help" {
+            continue;
+        }
+        lines.push(option_line(&option));
+    }
+    if !command.examples.is_empty() {
+        lines.push(String::new());
+        lines.push("EXAMPLES".to_string());
+        for example in &command.examples {
+            lines.push(format!("  {example}"));
+        }
+    }
+    format!("{}\n", lines.join("\n"))
+}
