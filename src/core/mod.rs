@@ -4,6 +4,7 @@ pub mod arrays;
 pub mod decimate;
 pub mod detect;
 pub mod errors;
+pub mod expr;
 pub mod numeric;
 pub mod stats;
 pub mod time_axis;

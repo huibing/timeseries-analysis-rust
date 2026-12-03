@@ -12,7 +12,8 @@ use crate::cli::args::{
 };
 use crate::cli::commands::{add_absolute_range, meta_of, with_file};
 use crate::cli::output::file_info;
-use crate::cli::resolve::{parse_time_option, resolve_channel};
+use crate::cli::resolve::parse_time_option;
+use crate::cli::signal_expr::{classify_signal, evaluate_signal, SignalRequest};
 use crate::core::errors::{usage, usage_with_hint, ErrorCode, TsaError};
 use crate::formats::types::{ChannelInfo, ChannelRole, ReadChannelOptions, SeriesFile};
 use crate::json::{Map, Value};
@@ -61,6 +62,14 @@ pub fn write_command() -> CommandSpec {
     }
 }
 
+struct WriteTarget {
+    name: String,
+    path: String,
+    unit: Option<String>,
+    time: Vec<f64>,
+    values: Vec<f64>,
+}
+
 fn write_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
     let output_path = match ctx.positional(1) {
         Some(path) if !path.is_empty() => path.to_string(),
@@ -97,28 +106,83 @@ fn write_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
         let start = parse_time_option(ctx.str("start"), file, "--start")?;
         let end = parse_time_option(ctx.str("end"), file, "--end")?;
 
-        let targets: Vec<ChannelInfo> = match &signal {
-            Some(query) => {
-                let channel = resolve_channel(file, query)?;
-                if !channel.numeric {
-                    return Err(TsaError::new(
-                        ErrorCode::NotNumeric,
-                        format!("signal \"{}\" is not numeric", channel.name),
-                    ));
+        let mut targets: Vec<WriteTarget> = Vec::new();
+        let mut expression_metadata: Option<Map> = None;
+
+        match &signal {
+            Some(query) => match classify_signal(file, query)? {
+                SignalRequest::Channel(channel) => {
+                    if !channel.numeric {
+                        return Err(TsaError::new(
+                            ErrorCode::NotNumeric,
+                            format!("signal \"{}\" is not numeric", channel.name),
+                        ));
+                    }
+                    let data = file
+                        .read_channel(&channel.path, Some(ReadChannelOptions::new(start, end)))?;
+                    if data.y.is_empty() {
+                        return Err(TsaError::new(
+                            ErrorCode::Empty,
+                            format!(
+                                "no samples for \"{}\" in the requested time window",
+                                channel.name
+                            ),
+                        ));
+                    }
+                    targets.push(WriteTarget {
+                        name: channel.name,
+                        path: channel.path,
+                        unit: channel.unit,
+                        time: data.t,
+                        values: data.y,
+                    });
                 }
-                vec![channel]
-            }
+                SignalRequest::Expression { ast, text } => {
+                    let computed = evaluate_signal(file, &ast, &text, start, end)?;
+                    expression_metadata = Some(computed.metadata());
+                    let name = expression_channel_name(&computed.expression);
+                    targets.push(WriteTarget {
+                        name,
+                        path: computed.expression.clone(),
+                        unit: computed.data.unit.clone(),
+                        time: computed.data.t,
+                        values: computed.data.y,
+                    });
+                }
+            },
             None => {
                 let primary = primary_group(file);
-                file.list_channels()
+                let channels: Vec<ChannelInfo> = file
+                    .list_channels()
                     .iter()
                     .filter(|channel| channel.role == ChannelRole::Signal)
                     .filter(|channel| channel.numeric)
                     .filter(|channel| primary.map(|index| channel.group == index).unwrap_or(true))
                     .cloned()
-                    .collect()
+                    .collect();
+                for channel in channels {
+                    let data = file
+                        .read_channel(&channel.path, Some(ReadChannelOptions::new(start, end)))?;
+                    if data.y.is_empty() {
+                        return Err(TsaError::new(
+                            ErrorCode::Empty,
+                            format!(
+                                "no samples for \"{}\" in the requested time window",
+                                channel.name
+                            ),
+                        ));
+                    }
+                    targets.push(WriteTarget {
+                        name: channel.name,
+                        path: channel.path,
+                        unit: channel.unit,
+                        time: data.t,
+                        values: data.y,
+                    });
+                }
             }
-        };
+        }
+
         if targets.is_empty() {
             return Err(
                 TsaError::new(ErrorCode::Empty, "no numeric signal channel to write")
@@ -126,25 +190,11 @@ fn write_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
             );
         }
 
-        let mut time: Vec<f64> = Vec::new();
-        let mut columns: Vec<Vec<f64>> = Vec::new();
-        for channel in &targets {
-            let data =
-                file.read_channel(&channel.path, Some(ReadChannelOptions::new(start, end)))?;
-            if data.y.is_empty() {
-                return Err(TsaError::new(
-                    ErrorCode::Empty,
-                    format!(
-                        "no samples for \"{}\" in the requested time window",
-                        channel.name
-                    ),
-                ));
-            }
-            if columns.is_empty() {
-                time = data.t.clone();
-            } else if data.t.len() != time.len()
-                || data
-                    .t
+        let mut time = targets[0].time.clone();
+        for target in targets.iter().skip(1) {
+            if target.time.len() != time.len()
+                || target
+                    .time
                     .iter()
                     .zip(time.iter())
                     .any(|(left, right)| left != right)
@@ -153,15 +203,16 @@ fn write_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
                     ErrorCode::Parse,
                     format!(
                         "channel \"{}\" does not share the same time axis as \"{}\"",
-                        channel.name, targets[0].name
+                        target.name, targets[0].name
                     ),
                 )
                 .with_hint(
                     "write channels from the same channel group, or use --signal for one channel",
                 ));
             }
-            columns.push(data.y);
         }
+        let mut columns: Vec<Vec<f64>> =
+            targets.iter().map(|target| target.values.clone()).collect();
 
         let mut decimated = false;
         if max_points > 0.0 && time.len() > max_points as usize {
@@ -194,11 +245,11 @@ fn write_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
         let channels: Vec<Value> = targets
             .iter()
             .zip(columns.iter())
-            .map(|(channel, column)| {
+            .map(|(target, column)| {
                 crate::obj! {
-                    "name" => channel.name.as_str(),
-                    "path" => channel.path.as_str(),
-                    "unit" => &channel.unit,
+                    "name" => target.name.as_str(),
+                    "path" => target.path.as_str(),
+                    "unit" => &target.unit,
                     "samples" => column.len(),
                 }
             })
@@ -224,6 +275,11 @@ fn write_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
             "method" => if decimated { "stride" } else { "none" },
         };
         if let Value::Obj(map) = &mut data_value {
+            if let Some(metadata) = expression_metadata {
+                for (key, value) in metadata {
+                    map.insert(key, value);
+                }
+            }
             let extra: Map = add_absolute_range(ctx, file, range_start, range_end);
             for (key, value) in extra {
                 map.insert(key, value);
@@ -235,6 +291,21 @@ fn write_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
             meta: meta_of(file),
         })
     })
+}
+
+/// MDF4 通道名有长度限制；表达式可能很长，超长时截断，但输出里的 `expression` 保留全文。
+fn expression_channel_name(expression: &str) -> String {
+    if expression.len() <= 200 {
+        return expression.to_string();
+    }
+    let mut end = 0usize;
+    for (index, character) in expression.char_indices() {
+        if index + character.len_utf8() > 197 {
+            break;
+        }
+        end = index + character.len_utf8();
+    }
+    format!("{}...", &expression[..end])
 }
 
 fn primary_group(file: &dyn SeriesFile) -> Option<usize> {
@@ -282,7 +353,7 @@ fn write_mf4(
     comment: &str,
     compression: u8,
     time: &[f64],
-    targets: &[ChannelInfo],
+    targets: &[WriteTarget],
     columns: &[Vec<f64>],
 ) -> Result<(), TsaError> {
     let mut builder = SimpleWriter::new(output_path).group_name(group_name);
@@ -290,8 +361,8 @@ fn write_mf4(
         builder = builder.comment(comment);
     }
     builder = builder.time_channel("time", "s");
-    for channel in targets {
-        builder = builder.f64_channel(&channel.name, channel.unit.as_deref().unwrap_or(""));
+    for target in targets {
+        builder = builder.f64_channel(&target.name, target.unit.as_deref().unwrap_or(""));
     }
     if compression > 0 {
         builder = builder.compression(compression);

@@ -9,7 +9,8 @@ use crate::cli::args::{
 use crate::cli::output::{
     channel_with_stats, file_info, format_name, group_summary, to_iso, SCHEMA_VERSION,
 };
-use crate::cli::resolve::{glob_to_regexp, parse_time_option, resolve_channel};
+use crate::cli::resolve::{glob_to_regexp, parse_time_option};
+use crate::cli::signal_expr::{classify_signal, evaluate_signal, ComputedSignal, SignalRequest};
 use crate::core::decimate::{decimate, DecimateMethod};
 use crate::core::detect::{
     detect, DetectEvent, DetectorType, OscillationInfo, ResolvedParams, Sensitivity, TrendInfo,
@@ -448,229 +449,449 @@ fn signals_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
 
 // ---------------------------------------------------------------- describe
 
+fn require_signal(ctx: &RunContext) -> Result<String, TsaError> {
+    match ctx.str("signal") {
+        Some(signal) if !signal.is_empty() => Ok(signal.to_string()),
+        _ => Err(usage("missing required option \"--signal\"")),
+    }
+}
+
 fn describe_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
-    let signal = match ctx.str("signal") {
-        Some(signal) if !signal.is_empty() => signal.to_string(),
-        _ => return Err(usage("missing required option \"--signal\"")),
-    };
-    with_file(ctx, |file| {
-        let channel = resolve_channel(file, &signal)?;
-        if !channel.numeric {
-            return Err(TsaError::new(
-                ErrorCode::NotNumeric,
-                format!("signal \"{}\" is not numeric", channel.name),
-            )
-            .with_hint("use `tsa read --format csv` to inspect raw values"));
-        }
-
-        let start = parse_time_option(ctx.str("start"), file, "--start")?;
-        let end = parse_time_option(ctx.str("end"), file, "--end")?;
-        let max_points = ctx.num("max-points").unwrap_or(0.0);
-
-        let mut data =
-            file.read_channel(&channel.path, Some(ReadChannelOptions::new(start, end)))?;
-        if data.y.is_empty() {
-            return Err(TsaError::new(
-                ErrorCode::Empty,
-                format!(
-                    "no samples for \"{}\" in the requested time window",
-                    channel.name
-                ),
-            ));
-        }
-        if max_points > 0.0 && data.y.len() > max_points as usize {
-            let reduced = decimate(&data.t, &data.y, max_points, DecimateMethod::MinMax);
-            data.t = reduced.t;
-            data.y = reduced.y;
-        }
-
-        let axis = compute_time_axis(&data.t);
-        let gap_scan = find_gaps(&data.t, axis.tick.median.unwrap_or(0.0), 5.0, 20);
-        let stats = compute_stats(&data.t, &data.y);
-        let quality = compute_quality(&data.t, &data.y);
-
-        let mut duplicate_timestamps = 0usize;
-        for index in 1..data.t.len() {
-            if data.t[index] == data.t[index - 1] {
-                duplicate_timestamps += 1;
+    let signal = require_signal(ctx)?;
+    with_file(ctx, |file| match classify_signal(file, &signal)? {
+        SignalRequest::Channel(channel) => {
+            if !channel.numeric {
+                return Err(TsaError::new(
+                    ErrorCode::NotNumeric,
+                    format!("signal \"{}\" is not numeric", channel.name),
+                )
+                .with_hint("use `tsa read --format csv` to inspect raw values"));
             }
+            let start = parse_time_option(ctx.str("start"), file, "--start")?;
+            let end = parse_time_option(ctx.str("end"), file, "--end")?;
+            let max_points = ctx.num("max-points").unwrap_or(0.0);
+            describe_channel(file, channel, start, end, max_points)
         }
-
-        let mut signal_value = channel.to_value();
-        if let Value::Obj(map) = &mut signal_value {
-            map.insert(
-                "min".to_string(),
-                stats.min.map(Value::from).unwrap_or(Value::Null),
-            );
-            map.insert(
-                "max".to_string(),
-                stats.max.map(Value::from).unwrap_or(Value::Null),
-            );
-            map.insert(
-                "mean".to_string(),
-                stats.mean.map(Value::from).unwrap_or(Value::Null),
-            );
+        SignalRequest::Expression { ast, text } => {
+            let start = parse_time_option(ctx.str("start"), file, "--start")?;
+            let end = parse_time_option(ctx.str("end"), file, "--end")?;
+            let max_points = ctx.num("max-points").unwrap_or(0.0);
+            let computed = evaluate_signal(file, &ast, &text, start, end)?;
+            describe_expression(file, computed, max_points)
         }
+    })
+}
 
-        let mut axis_value = axis.to_value();
-        if let Value::Obj(map) = &mut axis_value {
-            map.insert(
-                "duplicateTimestamps".to_string(),
-                Value::from(duplicate_timestamps),
-            );
-            map.insert(
-                "gaps".to_string(),
-                Value::Arr(gap_scan.gaps.iter().map(gap_value).collect()),
-            );
-            map.insert("gapsTotal".to_string(), Value::from(gap_scan.total));
-            map.insert("gapsTruncated".to_string(), Value::Bool(gap_scan.truncated));
+fn describe_channel(
+    file: &dyn SeriesFile,
+    channel: ChannelInfo,
+    start: Option<f64>,
+    end: Option<f64>,
+    max_points: f64,
+) -> Result<CommandResult, TsaError> {
+    let mut data = file.read_channel(&channel.path, Some(ReadChannelOptions::new(start, end)))?;
+    if data.y.is_empty() {
+        return Err(TsaError::new(
+            ErrorCode::Empty,
+            format!(
+                "no samples for \"{}\" in the requested time window",
+                channel.name
+            ),
+        ));
+    }
+    if max_points > 0.0 && data.y.len() > max_points as usize {
+        let reduced = decimate(&data.t, &data.y, max_points, DecimateMethod::MinMax);
+        data.t = reduced.t;
+        data.y = reduced.y;
+    }
+
+    let axis = compute_time_axis(&data.t);
+    let gap_scan = find_gaps(&data.t, axis.tick.median.unwrap_or(0.0), 5.0, 20);
+    let stats = compute_stats(&data.t, &data.y);
+    let quality = compute_quality(&data.t, &data.y);
+
+    let mut duplicate_timestamps = 0usize;
+    for index in 1..data.t.len() {
+        if data.t[index] == data.t[index - 1] {
+            duplicate_timestamps += 1;
         }
+    }
 
-        let data = crate::obj! {
-            "file" => file_info(file),
-            "signal" => signal_value,
-            "range" => crate::obj! {
-                "start" => axis.start,
-                "end" => axis.end,
-                "duration" => axis.duration,
-            },
-            "timeAxis" => axis_value,
-            "stats" => stats_value(&stats),
-            "quality" => quality_value(&quality),
-        };
-        Ok(CommandResult {
-            data,
-            meta: meta_of(file),
-        })
+    let mut signal_value = channel.to_value();
+    if let Value::Obj(map) = &mut signal_value {
+        map.insert(
+            "min".to_string(),
+            stats.min.map(Value::from).unwrap_or(Value::Null),
+        );
+        map.insert(
+            "max".to_string(),
+            stats.max.map(Value::from).unwrap_or(Value::Null),
+        );
+        map.insert(
+            "mean".to_string(),
+            stats.mean.map(Value::from).unwrap_or(Value::Null),
+        );
+    }
+
+    let mut axis_value = axis.to_value();
+    if let Value::Obj(map) = &mut axis_value {
+        map.insert(
+            "duplicateTimestamps".to_string(),
+            Value::from(duplicate_timestamps),
+        );
+        map.insert(
+            "gaps".to_string(),
+            Value::Arr(gap_scan.gaps.iter().map(gap_value).collect()),
+        );
+        map.insert("gapsTotal".to_string(), Value::from(gap_scan.total));
+        map.insert("gapsTruncated".to_string(), Value::Bool(gap_scan.truncated));
+    }
+
+    let data = crate::obj! {
+        "file" => file_info(file),
+        "signal" => signal_value,
+        "range" => crate::obj! {
+            "start" => axis.start,
+            "end" => axis.end,
+            "duration" => axis.duration,
+        },
+        "timeAxis" => axis_value,
+        "stats" => stats_value(&stats),
+        "quality" => quality_value(&quality),
+    };
+    Ok(CommandResult {
+        data,
+        meta: meta_of(file),
+    })
+}
+
+fn describe_expression(
+    file: &dyn SeriesFile,
+    computed: ComputedSignal,
+    max_points: f64,
+) -> Result<CommandResult, TsaError> {
+    let mut data = computed.data.clone();
+    if data.y.is_empty() {
+        return Err(TsaError::new(
+            ErrorCode::Empty,
+            format!(
+                "no samples for expression \"{}\" in the requested time window",
+                computed.expression
+            ),
+        ));
+    }
+    if max_points > 0.0 && data.y.len() > max_points as usize {
+        let reduced = decimate(&data.t, &data.y, max_points, DecimateMethod::MinMax);
+        data.t = reduced.t;
+        data.y = reduced.y;
+    }
+
+    let axis = compute_time_axis(&data.t);
+    let gap_scan = find_gaps(&data.t, axis.tick.median.unwrap_or(0.0), 5.0, 20);
+    let stats = compute_stats(&data.t, &data.y);
+    let quality = compute_quality(&data.t, &data.y);
+
+    let mut duplicate_timestamps = 0usize;
+    for index in 1..data.t.len() {
+        if data.t[index] == data.t[index - 1] {
+            duplicate_timestamps += 1;
+        }
+    }
+
+    let mut signal_value = computed.signal_value();
+    if let Value::Obj(map) = &mut signal_value {
+        map.insert(
+            "min".to_string(),
+            stats.min.map(Value::from).unwrap_or(Value::Null),
+        );
+        map.insert(
+            "max".to_string(),
+            stats.max.map(Value::from).unwrap_or(Value::Null),
+        );
+        map.insert(
+            "mean".to_string(),
+            stats.mean.map(Value::from).unwrap_or(Value::Null),
+        );
+    }
+
+    let mut axis_value = axis.to_value();
+    if let Value::Obj(map) = &mut axis_value {
+        map.insert(
+            "duplicateTimestamps".to_string(),
+            Value::from(duplicate_timestamps),
+        );
+        map.insert(
+            "gaps".to_string(),
+            Value::Arr(gap_scan.gaps.iter().map(gap_value).collect()),
+        );
+        map.insert("gapsTotal".to_string(), Value::from(gap_scan.total));
+        map.insert("gapsTruncated".to_string(), Value::Bool(gap_scan.truncated));
+    }
+
+    let data = crate::obj! {
+        "file" => file_info(file),
+        "signal" => signal_value,
+        "range" => crate::obj! {
+            "start" => axis.start,
+            "end" => axis.end,
+            "duration" => axis.duration,
+        },
+        "timeAxis" => axis_value,
+        "stats" => stats_value(&stats),
+        "quality" => quality_value(&quality),
+    };
+    Ok(CommandResult {
+        data,
+        meta: meta_of(file),
     })
 }
 
 // ---------------------------------------------------------------- read
 
 fn read_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
-    let signal = match ctx.str("signal") {
-        Some(signal) if !signal.is_empty() => signal.to_string(),
-        _ => return Err(usage("missing required option \"--signal\"")),
+    let signal = require_signal(ctx)?;
+    with_file(ctx, |file| match classify_signal(file, &signal)? {
+        SignalRequest::Channel(channel) => {
+            if !channel.numeric {
+                return Err(TsaError::new(
+                    ErrorCode::NotNumeric,
+                    format!("signal \"{}\" is not numeric", channel.name),
+                )
+                .with_hint("use `tsa read --format csv` on a numeric column"));
+            }
+            let start = parse_time_option(ctx.str("start"), file, "--start")?;
+            let end = parse_time_option(ctx.str("end"), file, "--end")?;
+            read_channel_signal(ctx, file, channel, start, end)
+        }
+        SignalRequest::Expression { ast, text } => {
+            let start = parse_time_option(ctx.str("start"), file, "--start")?;
+            let end = parse_time_option(ctx.str("end"), file, "--end")?;
+            let computed = evaluate_signal(file, &ast, &text, start, end)?;
+            read_expression(ctx, file, computed)
+        }
+    })
+}
+
+fn read_channel_signal(
+    ctx: &RunContext,
+    file: &dyn SeriesFile,
+    channel: ChannelInfo,
+    start: Option<f64>,
+    end: Option<f64>,
+) -> Result<CommandResult, TsaError> {
+    let max_points = ctx.num("max-points").unwrap_or(2000.0);
+    let method = DecimateMethod::parse(ctx.str("method").unwrap_or("minmax"))
+        .unwrap_or(DecimateMethod::MinMax);
+
+    let data = file.read_channel(&channel.path, Some(ReadChannelOptions::new(start, end)))?;
+    if data.y.is_empty() {
+        return Err(TsaError::new(
+            ErrorCode::Empty,
+            format!(
+                "no samples for \"{}\" in the requested time window",
+                channel.name
+            ),
+        ));
+    }
+
+    let reduced = decimate(&data.t, &data.y, max_points, method);
+    let points: Vec<Value> = reduced
+        .t
+        .iter()
+        .zip(reduced.y.iter())
+        .map(|(t, y)| crate::arr![*t, *y])
+        .collect();
+    let range_start = data.t[0];
+    let range_end = data.t[data.t.len() - 1];
+
+    let mut data_value = crate::obj! {
+        "file" => file_info(file),
+        "signal" => channel.name.as_str(),
+        "path" => channel.path.as_str(),
+        "unit" => &channel.unit,
+        "range" => crate::obj! { "start" => range_start, "end" => range_end },
+        "total" => data.t.len(),
+        "returned" => points.len(),
+        "decimated" => reduced.decimated,
+        "method" => if reduced.decimated { method.as_str() } else { "none" },
+        "points" => Value::Arr(points),
     };
-    with_file(ctx, |file| {
-        let channel = resolve_channel(file, &signal)?;
-        if !channel.numeric {
-            return Err(TsaError::new(
-                ErrorCode::NotNumeric,
-                format!("signal \"{}\" is not numeric", channel.name),
-            )
-            .with_hint("use `tsa read --format csv` on a numeric column"));
-        }
-        let start = parse_time_option(ctx.str("start"), file, "--start")?;
-        let end = parse_time_option(ctx.str("end"), file, "--end")?;
-        let max_points = ctx.num("max-points").unwrap_or(2000.0);
-        let method = DecimateMethod::parse(ctx.str("method").unwrap_or("minmax"))
-            .unwrap_or(DecimateMethod::MinMax);
+    if let Value::Obj(map) = &mut data_value {
+        insert_all(map, add_absolute_range(ctx, file, range_start, range_end));
+    }
+    Ok(CommandResult {
+        data: data_value,
+        meta: meta_of(file),
+    })
+}
 
-        let data = file.read_channel(&channel.path, Some(ReadChannelOptions::new(start, end)))?;
-        if data.y.is_empty() {
-            return Err(TsaError::new(
-                ErrorCode::Empty,
-                format!(
-                    "no samples for \"{}\" in the requested time window",
-                    channel.name
-                ),
-            ));
-        }
+fn read_expression(
+    ctx: &RunContext,
+    file: &dyn SeriesFile,
+    computed: ComputedSignal,
+) -> Result<CommandResult, TsaError> {
+    let metadata = computed.metadata();
+    let data = computed.data;
+    if data.y.is_empty() {
+        return Err(TsaError::new(
+            ErrorCode::Empty,
+            format!(
+                "no samples for expression \"{}\" in the requested time window",
+                computed.expression
+            ),
+        ));
+    }
+    let max_points = ctx.num("max-points").unwrap_or(2000.0);
+    let method = DecimateMethod::parse(ctx.str("method").unwrap_or("minmax"))
+        .unwrap_or(DecimateMethod::MinMax);
 
-        let reduced = decimate(&data.t, &data.y, max_points, method);
-        let points: Vec<Value> = reduced
-            .t
-            .iter()
-            .zip(reduced.y.iter())
-            .map(|(t, y)| crate::arr![*t, *y])
-            .collect();
-        let range_start = data.t[0];
-        let range_end = data.t[data.t.len() - 1];
+    let reduced = decimate(&data.t, &data.y, max_points, method);
+    let points: Vec<Value> = reduced
+        .t
+        .iter()
+        .zip(reduced.y.iter())
+        .map(|(t, y)| crate::arr![*t, *y])
+        .collect();
+    let range_start = data.t[0];
+    let range_end = data.t[data.t.len() - 1];
 
-        let mut data_value = crate::obj! {
-            "file" => file_info(file),
-            "signal" => channel.name.as_str(),
-            "path" => channel.path.as_str(),
-            "unit" => &channel.unit,
-            "range" => crate::obj! { "start" => range_start, "end" => range_end },
-            "total" => data.t.len(),
-            "returned" => points.len(),
-            "decimated" => reduced.decimated,
-            "method" => if reduced.decimated { method.as_str() } else { "none" },
-            "points" => Value::Arr(points),
-        };
-        if let Value::Obj(map) = &mut data_value {
-            insert_all(map, add_absolute_range(ctx, file, range_start, range_end));
-        }
-        Ok(CommandResult {
-            data: data_value,
-            meta: meta_of(file),
-        })
+    let mut data_value = crate::obj! {
+        "file" => file_info(file),
+        "signal" => computed.expression.as_str(),
+        "path" => computed.expression.as_str(),
+        "unit" => &data.unit,
+        "range" => crate::obj! { "start" => range_start, "end" => range_end },
+        "total" => data.t.len(),
+        "returned" => points.len(),
+        "decimated" => reduced.decimated,
+        "method" => if reduced.decimated { method.as_str() } else { "none" },
+        "points" => Value::Arr(points),
+    };
+    if let Value::Obj(map) = &mut data_value {
+        insert_all(map, metadata);
+        insert_all(map, add_absolute_range(ctx, file, range_start, range_end));
+    }
+    Ok(CommandResult {
+        data: data_value,
+        meta: meta_of(file),
     })
 }
 
 // ---------------------------------------------------------------- stats
 
 fn stats_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
-    let signal = match ctx.str("signal") {
-        Some(signal) if !signal.is_empty() => signal.to_string(),
-        _ => return Err(usage("missing required option \"--signal\"")),
-    };
-    with_file(ctx, |file| {
-        let channel = resolve_channel(file, &signal)?;
-        if !channel.numeric {
-            return Err(TsaError::new(
-                ErrorCode::NotNumeric,
-                format!("signal \"{}\" is not numeric", channel.name),
-            ));
-        }
-        let start = parse_time_option(ctx.str("start"), file, "--start")?;
-        let end = parse_time_option(ctx.str("end"), file, "--end")?;
-        let data = file.read_channel(&channel.path, Some(ReadChannelOptions::new(start, end)))?;
-        if data.y.is_empty() {
-            return Err(TsaError::new(
-                ErrorCode::Empty,
-                format!(
-                    "no samples for \"{}\" in the requested time window",
-                    channel.name
-                ),
-            ));
-        }
-
-        let stats = compute_stats(&data.t, &data.y);
-        let range_start = data.t[0];
-        let range_end = data.t[data.t.len() - 1];
-        let missing = data.total_samples.saturating_sub(data.t.len());
-
-        let mut data_value = crate::obj! {
-            "file" => file_info(file),
-            "signal" => channel.name.as_str(),
-            "path" => channel.path.as_str(),
-            "unit" => &channel.unit,
-            "range" => crate::obj! { "start" => range_start, "end" => range_end },
-        };
-        if let Value::Obj(map) = &mut data_value {
-            if let Value::Obj(stats_map) = stats_value(&stats) {
-                insert_all(map, stats_map);
+    let signal = require_signal(ctx)?;
+    with_file(ctx, |file| match classify_signal(file, &signal)? {
+        SignalRequest::Channel(channel) => {
+            if !channel.numeric {
+                return Err(TsaError::new(
+                    ErrorCode::NotNumeric,
+                    format!("signal \"{}\" is not numeric", channel.name),
+                ));
             }
-            map.insert("missing".to_string(), Value::from(missing));
-            insert_all(map, add_absolute_range(ctx, file, range_start, range_end));
+            let start = parse_time_option(ctx.str("start"), file, "--start")?;
+            let end = parse_time_option(ctx.str("end"), file, "--end")?;
+            stats_channel(ctx, file, channel, start, end)
         }
-        Ok(CommandResult {
-            data: data_value,
-            meta: meta_of(file),
-        })
+        SignalRequest::Expression { ast, text } => {
+            let start = parse_time_option(ctx.str("start"), file, "--start")?;
+            let end = parse_time_option(ctx.str("end"), file, "--end")?;
+            let computed = evaluate_signal(file, &ast, &text, start, end)?;
+            stats_expression(ctx, file, computed)
+        }
+    })
+}
+
+fn stats_channel(
+    ctx: &RunContext,
+    file: &dyn SeriesFile,
+    channel: ChannelInfo,
+    start: Option<f64>,
+    end: Option<f64>,
+) -> Result<CommandResult, TsaError> {
+    let data = file.read_channel(&channel.path, Some(ReadChannelOptions::new(start, end)))?;
+    if data.y.is_empty() {
+        return Err(TsaError::new(
+            ErrorCode::Empty,
+            format!(
+                "no samples for \"{}\" in the requested time window",
+                channel.name
+            ),
+        ));
+    }
+
+    let stats = compute_stats(&data.t, &data.y);
+    let range_start = data.t[0];
+    let range_end = data.t[data.t.len() - 1];
+    let missing = data.total_samples.saturating_sub(data.t.len());
+
+    let mut data_value = crate::obj! {
+        "file" => file_info(file),
+        "signal" => channel.name.as_str(),
+        "path" => channel.path.as_str(),
+        "unit" => &channel.unit,
+        "range" => crate::obj! { "start" => range_start, "end" => range_end },
+    };
+    if let Value::Obj(map) = &mut data_value {
+        if let Value::Obj(stats_map) = stats_value(&stats) {
+            insert_all(map, stats_map);
+        }
+        map.insert("missing".to_string(), Value::from(missing));
+        insert_all(map, add_absolute_range(ctx, file, range_start, range_end));
+    }
+    Ok(CommandResult {
+        data: data_value,
+        meta: meta_of(file),
+    })
+}
+
+fn stats_expression(
+    ctx: &RunContext,
+    file: &dyn SeriesFile,
+    computed: ComputedSignal,
+) -> Result<CommandResult, TsaError> {
+    let metadata = computed.metadata();
+    let data = computed.data;
+    if data.y.is_empty() {
+        return Err(TsaError::new(
+            ErrorCode::Empty,
+            format!(
+                "no samples for expression \"{}\" in the requested time window",
+                computed.expression
+            ),
+        ));
+    }
+
+    let stats = compute_stats(&data.t, &data.y);
+    let range_start = data.t[0];
+    let range_end = data.t[data.t.len() - 1];
+    let missing = data.total_samples.saturating_sub(data.t.len());
+
+    let mut data_value = crate::obj! {
+        "file" => file_info(file),
+        "signal" => computed.expression.as_str(),
+        "path" => computed.expression.as_str(),
+        "unit" => &data.unit,
+        "range" => crate::obj! { "start" => range_start, "end" => range_end },
+    };
+    if let Value::Obj(map) = &mut data_value {
+        if let Value::Obj(stats_map) = stats_value(&stats) {
+            insert_all(map, stats_map);
+        }
+        map.insert("missing".to_string(), Value::from(missing));
+        insert_all(map, metadata);
+        insert_all(map, add_absolute_range(ctx, file, range_start, range_end));
+    }
+    Ok(CommandResult {
+        data: data_value,
+        meta: meta_of(file),
     })
 }
 
 // ---------------------------------------------------------------- detect
 
 fn detect_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
-    let signal = match ctx.str("signal") {
-        Some(signal) if !signal.is_empty() => signal.to_string(),
-        _ => return Err(usage("missing required option \"--signal\"")),
-    };
+    let signal = require_signal(ctx)?;
 
     let raw_detectors: Vec<String> = ctx
         .str("detectors")
@@ -699,73 +920,157 @@ fn detect_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
         .filter_map(|item| DetectorType::parse(item))
         .collect();
 
-    with_file(ctx, |file| {
-        let channel = resolve_channel(file, &signal)?;
-        if !channel.numeric {
-            return Err(TsaError::new(
-                ErrorCode::NotNumeric,
-                format!("signal \"{}\" is not numeric", channel.name),
-            ));
+    with_file(ctx, |file| match classify_signal(file, &signal)? {
+        SignalRequest::Channel(channel) => {
+            if !channel.numeric {
+                return Err(TsaError::new(
+                    ErrorCode::NotNumeric,
+                    format!("signal \"{}\" is not numeric", channel.name),
+                ));
+            }
+            let start = parse_time_option(ctx.str("start"), file, "--start")?;
+            let end = parse_time_option(ctx.str("end"), file, "--end")?;
+            detect_channel(ctx, file, channel, start, end, detectors.clone())
         }
-        let start = parse_time_option(ctx.str("start"), file, "--start")?;
-        let end = parse_time_option(ctx.str("end"), file, "--end")?;
-        let data = file.read_channel(&channel.path, Some(ReadChannelOptions::new(start, end)))?;
-        if data.y.is_empty() {
-            return Err(TsaError::new(
-                ErrorCode::Empty,
-                format!(
-                    "no samples for \"{}\" in the requested time window",
-                    channel.name
-                ),
-            ));
+        SignalRequest::Expression { ast, text } => {
+            let start = parse_time_option(ctx.str("start"), file, "--start")?;
+            let end = parse_time_option(ctx.str("end"), file, "--end")?;
+            let computed = evaluate_signal(file, &ast, &text, start, end)?;
+            detect_expression(ctx, file, computed, detectors)
         }
+    })
+}
 
-        let sensitivity = Sensitivity::parse(ctx.str("sensitivity").unwrap_or("medium"))
-            .unwrap_or(Sensitivity::Medium);
-        let mut options = crate::core::detect::DetectOptions::new(detectors, sensitivity);
-        options.threshold = ctx.num("threshold");
-        options.window = ctx.num("window");
-        options.min_duration = ctx.num("min-duration");
-        options.gap_factor = ctx.num("gap-factor");
-        options.max_events = ctx.num("max-events");
+fn detect_options(
+    ctx: &RunContext,
+    detectors: Vec<DetectorType>,
+) -> crate::core::detect::DetectOptions {
+    let sensitivity = Sensitivity::parse(ctx.str("sensitivity").unwrap_or("medium"))
+        .unwrap_or(Sensitivity::Medium);
+    let mut options = crate::core::detect::DetectOptions::new(detectors, sensitivity);
+    options.threshold = ctx.num("threshold");
+    options.window = ctx.num("window");
+    options.min_duration = ctx.num("min-duration");
+    options.gap_factor = ctx.num("gap-factor");
+    options.max_events = ctx.num("max-events");
+    options
+}
 
-        let result = detect(&data.t, &data.y, &options);
+fn detect_channel(
+    ctx: &RunContext,
+    file: &dyn SeriesFile,
+    channel: ChannelInfo,
+    start: Option<f64>,
+    end: Option<f64>,
+    detectors: Vec<DetectorType>,
+) -> Result<CommandResult, TsaError> {
+    let data = file.read_channel(&channel.path, Some(ReadChannelOptions::new(start, end)))?;
+    if data.y.is_empty() {
+        return Err(TsaError::new(
+            ErrorCode::Empty,
+            format!(
+                "no samples for \"{}\" in the requested time window",
+                channel.name
+            ),
+        ));
+    }
 
-        let range_start = data.t[0];
-        let range_end = data.t[data.t.len() - 1];
-        let events: Vec<Value> = result.events.iter().map(DetectEvent::to_value).collect();
-        let mut summary = Map::new();
-        summary.insert("total".to_string(), Value::from(result.summary_total));
-        let mut by_type = Map::new();
-        for (key, value) in &result.summary_by_type {
-            by_type.insert(key.clone(), Value::from(*value));
-        }
-        summary.insert("byType".to_string(), Value::Obj(by_type));
+    let options = detect_options(ctx, detectors);
+    let result = detect(&data.t, &data.y, &options);
 
-        let mut data_value = crate::obj! {
-            "file" => file_info(file),
-            "signal" => channel.name.as_str(),
-            "path" => channel.path.as_str(),
-            "unit" => &channel.unit,
-            "range" => crate::obj! {
-                "start" => range_start,
-                "end" => range_end,
-                "samples" => data.t.len(),
-            },
-            "params" => params_value(&result.params),
-            "events" => Value::Arr(events),
-            "trend" => trend_value(&result.trend),
-            "oscillation" => result.oscillation.as_ref().map(oscillation_value),
-            "summary" => Value::Obj(summary),
-            "truncated" => result.truncated,
-        };
-        if let Value::Obj(map) = &mut data_value {
-            insert_all(map, add_absolute_range(ctx, file, range_start, range_end));
-        }
-        Ok(CommandResult {
-            data: data_value,
-            meta: meta_of(file),
-        })
+    let range_start = data.t[0];
+    let range_end = data.t[data.t.len() - 1];
+    let events: Vec<Value> = result.events.iter().map(DetectEvent::to_value).collect();
+    let mut summary = Map::new();
+    summary.insert("total".to_string(), Value::from(result.summary_total));
+    let mut by_type = Map::new();
+    for (key, value) in &result.summary_by_type {
+        by_type.insert(key.clone(), Value::from(*value));
+    }
+    summary.insert("byType".to_string(), Value::Obj(by_type));
+
+    let mut data_value = crate::obj! {
+        "file" => file_info(file),
+        "signal" => channel.name.as_str(),
+        "path" => channel.path.as_str(),
+        "unit" => &channel.unit,
+        "range" => crate::obj! {
+            "start" => range_start,
+            "end" => range_end,
+            "samples" => data.t.len(),
+        },
+        "params" => params_value(&result.params),
+        "events" => Value::Arr(events),
+        "trend" => trend_value(&result.trend),
+        "oscillation" => result.oscillation.as_ref().map(oscillation_value),
+        "summary" => Value::Obj(summary),
+        "truncated" => result.truncated,
+    };
+    if let Value::Obj(map) = &mut data_value {
+        insert_all(map, add_absolute_range(ctx, file, range_start, range_end));
+    }
+    Ok(CommandResult {
+        data: data_value,
+        meta: meta_of(file),
+    })
+}
+
+fn detect_expression(
+    ctx: &RunContext,
+    file: &dyn SeriesFile,
+    computed: ComputedSignal,
+    detectors: Vec<DetectorType>,
+) -> Result<CommandResult, TsaError> {
+    let metadata = computed.metadata();
+    let data = computed.data;
+    if data.y.is_empty() {
+        return Err(TsaError::new(
+            ErrorCode::Empty,
+            format!(
+                "no samples for expression \"{}\" in the requested time window",
+                computed.expression
+            ),
+        ));
+    }
+
+    let options = detect_options(ctx, detectors);
+    let result = detect(&data.t, &data.y, &options);
+
+    let range_start = data.t[0];
+    let range_end = data.t[data.t.len() - 1];
+    let events: Vec<Value> = result.events.iter().map(DetectEvent::to_value).collect();
+    let mut summary = Map::new();
+    summary.insert("total".to_string(), Value::from(result.summary_total));
+    let mut by_type = Map::new();
+    for (key, value) in &result.summary_by_type {
+        by_type.insert(key.clone(), Value::from(*value));
+    }
+    summary.insert("byType".to_string(), Value::Obj(by_type));
+
+    let mut data_value = crate::obj! {
+        "file" => file_info(file),
+        "signal" => computed.expression.as_str(),
+        "path" => computed.expression.as_str(),
+        "unit" => &data.unit,
+        "range" => crate::obj! {
+            "start" => range_start,
+            "end" => range_end,
+            "samples" => data.t.len(),
+        },
+        "params" => params_value(&result.params),
+        "events" => Value::Arr(events),
+        "trend" => trend_value(&result.trend),
+        "oscillation" => result.oscillation.as_ref().map(oscillation_value),
+        "summary" => Value::Obj(summary),
+        "truncated" => result.truncated,
+    };
+    if let Value::Obj(map) = &mut data_value {
+        insert_all(map, metadata);
+        insert_all(map, add_absolute_range(ctx, file, range_start, range_end));
+    }
+    Ok(CommandResult {
+        data: data_value,
+        meta: meta_of(file),
     })
 }
 
@@ -881,7 +1186,12 @@ pub fn commands() -> &'static [CommandSpec] {
 /// 扩展命令（TS 版没有），不参与兼容契约。
 pub fn extension_commands() -> &'static [CommandSpec] {
     static EXTENSIONS: OnceLock<Vec<CommandSpec>> = OnceLock::new();
-    EXTENSIONS.get_or_init(|| vec![crate::cli::write::write_command()])
+    EXTENSIONS.get_or_init(|| {
+        vec![
+            crate::cli::write::write_command(),
+            crate::cli::expr_cmd::expr_command(),
+        ]
+    })
 }
 
 /// 兼容命令 + 扩展命令，用于参数解析与命令查找。

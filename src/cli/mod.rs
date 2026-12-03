@@ -2,8 +2,10 @@
 
 pub mod args;
 pub mod commands;
+pub mod expr_cmd;
 pub mod help;
 pub mod main;
 pub mod output;
 pub mod resolve;
+pub mod signal_expr;
 pub mod write;

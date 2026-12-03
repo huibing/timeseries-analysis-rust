@@ -109,6 +109,31 @@ pub fn command_help(command: &crate::cli::args::CommandSpec) -> String {
         }
         lines.push(option_line(&option));
     }
+    if command.options.iter().any(|option| option.name == "signal") {
+        lines.push(String::new());
+        lines.push("SIGNAL EXPRESSIONS".to_string());
+        lines.push(
+            "  -s <name>           原始通道：全路径 / 精确名 / 大小写不敏感 / 唯一前缀".to_string(),
+        );
+        lines.push("  -s <expression>     通道上的算术：+ - * / % ^ 与括号".to_string());
+        lines
+            .push("  -s \"=<expression>\"  强制表达式模式（文本同时也是一个通道名时）".to_string());
+        lines.push(
+            "  通道引用            VehicleSpeed、group1.slow、sig(\"Engine Speed\")".to_string(),
+        );
+        lines.push("  时间/常量           t（或 time）、dt、pi、e、tau".to_string());
+        lines.push("  函数                sin/cos/exp/ln/sqrt/abs/min/max/clamp、".to_string());
+        lines.push(
+            "                      diff/deriv/integral/cumsum/shift、movmean/movsum/movstd、"
+                .to_string(),
+        );
+        lines.push("                      mean/std/rms/median/amin/amax".to_string());
+        lines.push("  示例                -s \"VehicleSpeed * 3.6\"".to_string());
+        lines.push("                      -s \"VehicleSpeed - CoolantTemp\"".to_string());
+        lines.push("                      -s \"deriv(VehicleSpeed)\"".to_string());
+        lines.push("                      -s \"sin(2*pi*t)\"".to_string());
+        lines.push("  完整语法与函数表    tsa expr".to_string());
+    }
     if !command.examples.is_empty() {
         lines.push(String::new());
         lines.push("EXAMPLES".to_string());

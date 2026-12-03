@@ -24,6 +24,8 @@ MF4/MDF4 的读取与写入统一使用 `D:\workspace\rust\mf4_rust`（crate `mf
 | R12 | `--start/--end` 支持秒与 ISO-8601；`--absolute` 输出 ISO 时间 | ✅ | `src/datetime.rs` |
 | R13 | 机器可读自描述（`schema`） | ✅ | `src/cli/commands.rs` |
 | R14 | **扩展**：MDF4 写入（`write`） | ✅ 新增 | `src/cli/write.rs` |
+| R15 | **扩展**：`--signal` 表达式（多信号、时间变量、数学函数、离散微积分、结构化错误） | ✅ 新增 | `src/core/expr.rs`、`src/cli/signal_expr.rs` |
+| R16 | **扩展**：`expr` 机器可读语法/函数参考 | ✅ 新增 | `src/cli/expr_cmd.rs` |
 
 ## 3. 兼容性矩阵（逐字节对比）
 
@@ -44,6 +46,7 @@ MF4/MDF4 的读取与写入统一使用 `D:\workspace\rust\mf4_rust`（crate `mf
 | 输出格式 | 每个命令的 table / ndjson / csv / `--pretty` / `--out` |
 | 检测 | 默认检测器、指定检测器、灵敏度、窗口/阈值、最短持续时间、`--max-events` 截断、oscillation |
 | 错误细节 | 候选列表顺序、歧义列表 |
+| 信号表达式 | 单/多信号、时间变量、四则/幂、离散微积分、`sig()` 引号、`=` 强制、原始优先、重复 `-s`、语法/函数/名字/非数值/非单调/空窗口错误 |
 | stderr 提示 | `--format table` 下的 `hint:` 行、`--quiet` 抑制、json 不写 stderr |
 | 适配器选择 | 魔数优先于扩展名（`.csv` 里装 MDF4）、`formats` 列表、能力位 |
 | `--out` 文件内容 | 4 组（read csv / signals table / inspect ndjson / detect table）逐字节比较 |
@@ -54,6 +57,10 @@ MF4/MDF4 的读取与写入统一使用 `D:\workspace\rust\mf4_rust`（crate `mf
 | 差异 | 原因 | 影响面 |
 | --- | --- | --- |
 | 新增 `write` 命令 | 需求要求支持 MF4 写 | `--help` 多一个 `EXTENSIONS` 段、`schema` 多一个 `extensions` 数组；`commands` 数组不变 |
+| 新增 `expr` 命令 | 给 agent 提供机器可读的表达式语法/函数表 | 仅 `EXTENSIONS` / `schema.data.extensions`；`commands` 数组不变 |
+| `--signal` 支持表达式 | 需求要求多信号运算与离散微积分 | 原始信号优先：能按原规则解析的 `-s` 走旧路径，输出逐字节不变；仅未命中且含表达式语法时进入表达式模式，输出额外带 `expression`/`sources`/`grid` |
+| 重复 `-s` 报 `E_USAGE` | 旧版静默采用最后一个，容易掩盖 agent 的意图错误 | 仅重复给出 `--signal` 时；`details.kind="duplicateSignal"`，hint 指引改写成一个表达式或分多次调用 |
+| 带 `signal` 的命令帮助多 `SIGNAL EXPRESSIONS` 段 | 让 agent 在 `--help` 里直接看到表达式入口 | 仅 `describe/read/stats/detect/write` 的 `--help`；`tsa --help` 与 `schema` 的 `usage`/`examples` 不变 |
 | 新增 `--max-points` 的 `write` 语义（等间隔） | 多通道必须对齐 | 仅 `write` |
 | `schema --format table` 正常渲染 | TS 版此处抛 `TypeError: Cannot read properties of undefined (reading 'padEnd')`（`E_INTERNAL` / exit 1），属于 TS 版缺陷 | 仅该组合；parity 脚本列为已知差异 |
 | 不支持 MDF3 | `mf4_parse` 只解析 MDF4；TS 版通过 `mdf-reader` 的 v3 读取器支持 MDF3 | MDF3 文件返回 `E_UNSUPPORTED_FORMAT`（exit 4），提示明确说明只支持 4.x |
@@ -71,7 +78,7 @@ MF4/MDF4 的读取与写入统一使用 `D:\workspace\rust\mf4_rust`（crate `mf
 ## 6. 验收方式
 
 ```powershell
-cargo test                                  # 48 单元 + 55 集成
-cargo clippy --all-targets                  # 零警告
+cargo test                                  # 63 单元 + 63 集成
+cargo clippy --all-targets -- -D warnings   # 零警告
 pwsh -NoProfile -File tests\parity.ps1      # 191/191 与 JS 版逐字节一致（1 个已知差异跳过）
 ```

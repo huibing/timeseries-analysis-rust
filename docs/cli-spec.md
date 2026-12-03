@@ -21,6 +21,7 @@
 3. `--no-xxx` 只在 `xxx` 是布尔选项时表示取反；否则按未知选项处理。
 4. 未知选项报 `E_USAGE`，`hint` 里给出最接近的选项名。
 5. 枚举选项的非法值报 `E_USAGE`，`hint` 里列出合法值。
+6. `--signal` 只能出现一次；重复给出报 `E_USAGE`，`details.kind = "duplicateSignal"`。
 
 ## 全局选项
 
@@ -88,6 +89,45 @@ tsa signals <file> [--filter <glob>] [--limit 200] [--offset 0] [--sort name|sam
 - 排序：先按 `--sort` 字段，再按名称的 `localeCompare`（大小写不敏感）。
 - `tStart` / `tEnd` 来自该通道所在 group 的时间轴；`--no-stats` 时 `min/max/mean` 为 `null`。
 - `--filter` 是大小写不敏感的通配符（`*`、`?`），同时匹配名称与全路径。
+
+## 信号表达式（Rust 扩展）
+
+`describe` / `read` / `stats` / `detect` / `write` 的 `--signal` 都接受表达式。分类顺序：
+
+1. 整个文本先按原始通道规则解析（全路径 → 精确名 → 大小写不敏感 → 唯一前缀）；
+   命中时走旧路径，输出与 TS 版逐字节一致。
+2. 未命中且文本以 `=` 开头时，去掉 `=` 后强制按表达式解析。
+3. 未命中且文本含表达式元字符（`+ - * / % ^ ( ) , = " '`）或以数字开头时按表达式解析。
+4. 其余文本（普通名字/带空格的名字）保留原始 `E_SIGNAL_NOT_FOUND` / `E_SIGNAL_AMBIGUOUS`
+   及其候选，避免把拼写错误变成语法错误。
+
+```
+tsa stats <file> -s "VehicleSpeed * 3.6"
+tsa stats <file> -s "VehicleSpeed - CoolantTemp"
+tsa read  <file> -s "deriv(VehicleSpeed)" --max-points 200
+tsa stats <file> -s "sin(2*pi*t)"
+tsa stats <file> -s "sig(\"Engine Speed\") * 2"
+tsa stats <file> -s "=t"                  # 强制表达式
+```
+
+- 运算符：`+ - * / % ^`（`**` 别名）、一元 `+/-`、括号；`^` 右结合且比一元负号紧
+  （`-2^2 = -4`）；不支持隐式乘法、比较、三元。
+- 通道：裸标识符按原始规则解析；`sig("...")` / `sig('...')` 引用含空格或运算符的名字。
+- 保留变量：`t`（`time` 别名）、`dt`、`pi`、`e`、`tau`；通道叫这些名字时用 `sig("t")`。
+  原始信号优先：多数文件有 `time` 通道，`-s time` 会命中原始通道；要时间变量用
+  `-s t`（文件没有 `t` 通道时）或 `-s "=time"`。
+- 函数：三角/双曲、`exp/ln/log/log10/log2/sqrt/cbrt`、`abs/floor/ceil/round/trunc/sign`、
+  `pow/mod/hypot/min/max/clamp/lerp`、`diff/deriv/gradient/integral/cumtrapz/cumsum`、
+  `shift/lag/lead`、`movmean/movsum/movstd`、`mean/std/rms/median/amin/amax`。
+  完整表见 `tsa expr`。
+- 求值栅格：引用信号时取这些信号时间戳的并集（排序、精确去重），其他信号线性插值，
+  区间外不外推（NaN）；不引用信号时取样本数最多的 group 的时间轴。
+- 表达式输出在原有字段后追加 `expression`、`sources[]`、`grid`；原始信号输出没有这些字段。
+  `write` 的通道名取表达式文本（超长截断到 200 字节），单位按表达式推断。
+- 错误沿用既有错误码，`details.kind` 细分为 `syntax`、`unknownFunction`、`badArity`、
+  `unknownName`、`ambiguousName`、`nonNumeric`、`emptyWindow`、`noTimeAxis`、
+  `nonMonotonic`、`tooComplex`、`tooManySamples`、`duplicateSignal`；语法/名字错误带
+  `offset`、`line`、`column`、`caret`、`token`、`expected` / `suggestions`。
 
 ## `describe`
 
@@ -182,7 +222,7 @@ tsa schema
  "globalOptions":[...],"commands":[...],"errorCodes":[...],"formats":[...],"extensions":[...]}
 ```
 
-`commands` 只有兼容的 8 个命令；Rust 新增的 `write` 放在 `extensions` 里，保持
+`commands` 只有兼容的 8 个命令；Rust 新增的 `write`、`expr` 放在 `extensions` 里，保持
 `commands` 与 TS 版逐字节一致。
 
 > 已知差异：TS 版执行 `tsa schema --format table` 会抛 `TypeError`（`E_INTERNAL` / exit 1），
@@ -197,12 +237,12 @@ tsa schema
 | `csv` | 仅 `read`：`t,value` 两列 |
 | `ndjson` | 每行一个 JSON 对象；`read` 是点对象，其余命令是记录对象 |
 
-`table` / `ndjson` 对 8 个命令都可用；`csv` 只对 `read` 可用，其余命令报 `E_USAGE`。
+`table` / `ndjson` 对所有命令都可用（包括扩展命令）；`csv` 只对 `read` 可用，其余命令报 `E_USAGE`。
 
 ## `write`（Rust 扩展）
 
 ```
-tsa write <file> <output.mf4> [--signal <name>] [--start s] [--end s]
+tsa write <file> <output.mf4> [--signal <name|expression>] [--start s] [--end s]
           [--max-points 0] [--compression 0..9] [--group data] [--comment <text>]
 ```
 
@@ -217,4 +257,27 @@ tsa write <file> <output.mf4> [--signal <name>] [--start s] [--end s]
 - 输出固定单 DG / 单 CG：`time`（f64，单位 s）为 master，其后是被写通道（f64）。
 - 无 `--signal` 时写「样本数最多的 group」内全部数值通道；多通道必须共享同一时间轴。
 - `--max-points N` 用等间隔取样（保留首尾）并令 `method="stride"`。
+- `--signal` 是表达式时，通道名取表达式文本（超长截断到 200 字节），单位按表达式推断；
+  输出对象在 `method` 后追加 `expression`、`sources[]`、`grid`。
 - 生成的 MDF4 版本号 4.10，可被本工具与 TS 版直接读回。
+
+## `expr`（Rust 扩展）
+
+```
+tsa expr
+```
+
+不读文件，输出机器可读的表达式参考：
+
+```json
+{"grammar":"expr := ...",
+ "mode":{"rawFirst":"...","forceExpression":"...","fallback":"...","multipleSignals":"..."},
+ "channelReference":{"bare":"...","quoted":"...","resolution":"...","reserved":["t","time","dt","pi","e","tau"]},
+ "variables":[{"name":"t","aliases":["time"],"description":"..."}],
+ "operators":[{"token":"+","precedence":1,"associativity":"left","description":"..."}],
+ "functions":[{"name":"sin","signature":"sin(x)","arity":"1","kind":"unary","description":"..."}],
+ "evaluation":{...},"calculus":{...},
+ "limits":{"expressionBytes":4096,"nodes":512,"depth":64,"gridSamples":2000000,"diffDerivOrder":64},
+ "errors":[{"kind":"syntax","code":"E_USAGE","action":"..."}],
+ "examples":["VehicleSpeed * 3.6","deriv(VehicleSpeed)","sin(2*pi*t)"]}
+```

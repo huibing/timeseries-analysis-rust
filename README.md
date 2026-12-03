@@ -4,17 +4,17 @@
 
 - 兼容目标：TypeScript 版 `timeseries-analysis` v0.1.0 的全部只读能力——8 个命令、JSON/table/csv/ndjson 输出、错误码与退出码，**逐字节对齐**（`elapsedMs` 除外）。
 - MF4/MDF4 读写统一走 [`mf4_rust`](../mf4_rust)（crate `mf4_parse`，启用 `write` / `streaming` / `compression`）。
-- 相对 TS 版新增 `tsa write`：把任意已支持格式的信号写成 MDF4（见 [写 MDF4](#写-mdf4rust-扩展)）。
+- 相对 TS 版新增 `tsa write`（把任意已支持格式的信号写成 MDF4）与 `tsa expr`（表达式语法/函数参考），见 [写 MDF4](#写-mdf4rust-扩展) 和 [信号表达式](#信号表达式rust-扩展)。
 
 ```
 src/
-  cli/       参数解析、命令实现、输出渲染、帮助、write 扩展
+  cli/       参数解析、命令实现、输出渲染、帮助、write / expr 扩展
   core/      纯算法：统计、时间轴、抽稀、突变检测、数值工具、错误
   formats/   适配器注册表 + mdf4 / mdf4-rust / csv 三个适配器
   ecma.rs    ECMAScript 兼容的数字→字符串（JSON 字节级对齐的关键）
   json.rs    保持插入顺序的 JSON 值 + 序列化
 tests/
-  cli.rs        55 个端到端测试（真实进程，断言契约）
+  cli.rs        63 个端到端测试（真实进程，断言契约）
   parity.ps1    JS 版 vs Rust 版逐字节对比（191 个用例，另 1 个已知差异跳过）
   fixtures/     两个版本共用的测试数据（含边界用例：NaN / 内嵌换行 / 尾随空字段 / TSV / 魔数伪装）
 docs/
@@ -27,7 +27,7 @@ docs/
 
 ```powershell
 cargo build --release          # 产物：target\release\tsa.exe
-cargo test                     # 48 个单元测试 + 55 个集成测试
+cargo test                     # 63 个单元测试 + 63 个集成测试
 cargo clippy --all-targets     # 无警告
 pwsh -NoProfile -File tests\parity.ps1   # 与 JS 版逐字节对比（需要 node 和 JS 仓库）
 ```
@@ -45,6 +45,10 @@ tsa stats    run.mf4 -s VehicleSpeed --start 3 --end 4
 tsa detect   run.mf4 -s VehicleSpeed --sensitivity high
 tsa formats                                # 已注册格式及其能力
 tsa schema                                 # 机器可读的命令 / 参数 / 错误码描述
+tsa expr                                   # 表达式语法、函数表、求值规则
+tsa stats    run.mf4 -s "VehicleSpeed * 3.6"
+tsa stats    run.mf4 -s "VehicleSpeed - CoolantTemp"
+tsa read     run.mf4 -s "deriv(VehicleSpeed)" --max-points 200
 ```
 
 CSV 也直接支持，并会自动识别分隔符、表头、时间列与单位：
@@ -67,6 +71,7 @@ tsa read     log.csv -s "Engine Speed" --format table
 | `detect` | step / spike / gap / flatline / oscillation 事件检测 + 趋势 |
 | `schema` | 自描述：命令、参数、错误码、格式（`extensions` 里是 Rust 扩展命令） |
 | `write` | **扩展**：把信号写成 MDF4 |
+| `expr` | **扩展**：表达式语法、函数表、求值规则与错误分类 |
 
 全局选项：`--format json|table|csv|ndjson`（csv 仅 `read`）、`--pretty`、`--out <file>`、
 `--quiet`、`--absolute`、`--time-column`、`--delimiter`、`--header/--no-header`、`--engine js|rust`。
@@ -112,6 +117,74 @@ tsa read     log.csv -s "Engine Speed" --format table
 `E_SIGNAL_NOT_FOUND` 并附带候选（按编辑距离、再按 `localeCompare` 排序）；前缀命中多个时返回
 `E_SIGNAL_AMBIGUOUS` 并列出全部候选。
 
+## 信号表达式（Rust 扩展）
+
+所有接受 `--signal` 的命令（`describe` / `read` / `stats` / `detect` / `write`）都可以把
+`-s` 写成表达式。解析规则是 **原始信号优先**：
+
+1. 整个 `-s` 文本先按上面的原始通道规则解析；命中就完全走旧路径，输出逐字节不变。
+2. 原始通道未命中时按表达式解析。裸标识符就是通道名，规则与原始 `--signal` 相同。
+3. 文本同时也是一个通道名、但你想要表达式时，用 `=` 强制：`-s "=A+B"`。
+4. 看起来只是普通名字（不含运算符/括号/引号）的拼写错误仍返回原来的
+   `E_SIGNAL_NOT_FOUND` 和候选，不会变成语法错误。
+
+```powershell
+tsa stats run.mf4 -s "VehicleSpeed * 3.6"          # 单信号算术
+tsa stats run.mf4 -s "VehicleSpeed - CoolantTemp"  # 多信号，自动对齐时间栅格
+tsa read  run.mf4 -s "deriv(VehicleSpeed)"         # 离散微分
+tsa stats run.mf4 -s "integral(Torque)"            # 累计梯形积分
+tsa stats run.mf4 -s "sin(2*pi*t)"                 # 只引用时间
+tsa stats run.mf4 -s "sig(\"Engine Speed\") * 2"   # 名字含空格/运算符
+tsa stats run.mf4 -s "=t"                          # 强制表达式（通道也叫 t 时）
+```
+
+### 语法
+
+- 运算符：`+ - * / % ^`（`**` 是 `^` 的别名），一元 `+/-`，圆括号。
+- 优先级：`^` > 一元 `-` > `* / %` > `+ -`；`^` 右结合，`-2^2 = -4`。
+- **不支持隐式乘法**：`2t` 必须写 `2*t`；也不支持比较、三元、赋值。
+- 通道引用：`VehicleSpeed`、`group1.slow`、`sig("Engine Speed")`、`sig('...')`。
+- 保留变量：`t`（`time` 别名）、`dt`、`pi`、`e`、`tau`（`2π`）。
+  通道本身叫这些名字时用 `sig("t")`。注意原始信号优先：多数文件里有 `time` 通道，
+  所以 `-s time` 会命中原始通道；要时间变量请用 `-s t`（文件没有 `t` 通道时）
+  或 `-s "=time"`。
+- 重复给 `-s` 会报 `E_USAGE`（`details.kind = "duplicateSignal"`），
+  一个表达式可以引用任意多个信号；要多个独立输出请分别调用命令。
+
+### 函数
+
+| 类别 | 函数 |
+| --- | --- |
+| 三角/双曲 | `sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh atan2` |
+| 指数/对数 | `exp expm1 ln log log10 log2 sqrt cbrt` |
+| 取整/符号 | `abs floor ceil round trunc sign` |
+| 角度 | `deg2rad rad2deg` |
+| 通用 | `pow mod hypot min max clamp lerp` |
+| 离散微积分 | `diff deriv gradient integral cumtrapz cumsum shift lag lead` |
+| 滑动窗口 | `movmean movsum movstd`（尾部窗口，忽略 NaN） |
+| 聚合 | `mean std rms median amin amax`（整窗聚合后广播为常数） |
+
+### 求值与栅格
+
+- 引用信号时，栅格是这些信号时间戳的**并集**（排序、精确去重）；其他信号线性插值，
+  区间外不外推（NaN）。`grid.mode` 为 `union`；只有一个信号且无插值时是 `signal`。
+- 不引用信号（例如 `sin(2*pi*t)`）时，取样本数最多的 group 的时间轴，`grid.mode = "primary"`。
+- `--start/--end` 同时作用于源信号读取和输出栅格；`t` 是相对秒，与 `read` 的 `points[].t` 一致。
+- `diff(x) = x[i]-x[i-1]`，首样本 NaN；`deriv(x) = diff(x)/Δt`，首样本 NaN；
+  `integral(x)` 是累计梯形积分，首样本 0；`shift(x,n)` 正数向后延迟。
+- 表达式输出额外带 `expression`、`sources[]`（name/path/unit/role/samples/tStart/tEnd/group）
+  和 `grid`（mode/samples/interpolated/start/end）；原始信号输出不会多这些字段。
+
+### 错误与限制
+
+错误沿用既有错误码，用 `details.kind` 区分：`syntax`、`unknownFunction`、`badArity`、
+`unknownName`、`ambiguousName`、`nonNumeric`、`emptyWindow`、`noTimeAxis`、`nonMonotonic`、
+`tooComplex`、`tooManySamples`、`duplicateSignal`。语法/名字错误还带 `offset`、`line`、
+`column`、`caret`、`token`、`expected` / `suggestions`，可直接据此修正。
+
+限制：表达式 ≤ 4096 字节、≤ 512 个 AST 节点、≤ 64 层嵌套、栅格 ≤ 2,000,000 个样本；
+`diff/deriv` 阶数 ≤ 64。完整机器可读版本见 `tsa expr`。
+
 ## 写 MDF4（Rust 扩展）
 
 TS 版只读，这里补上了写能力（底层 `mf4_parse::writer::SimpleWriter`）：
@@ -125,12 +198,17 @@ tsa write log.csv out.mf4 --max-points 500 --group converted
 
 # 只导出一段时间
 tsa write run.mf4 out.mf4 -s Torque --start 3 --end 4
+
+# 把表达式结果写成新通道（通道名就是表达式文本）
+tsa write run.mf4 out.mf4 -s "VehicleSpeed * 3.6"
 ```
 
 - 输出固定为单 data group / 单 channel group：`time`（f64 秒）在前，其后是被写通道（f64）。
 - 不给 `--signal` 时，写「样本数最多的 group」内全部数值通道；多通道必须共享同一时间轴
   （同一 group 内天然满足），否则报 `E_PARSE` 并提示改用 `--signal`。
 - `--max-points N` 用等间隔取样（保留首尾），保证多通道严格对齐；`method` 输出为 `stride`。
+- `--signal` 也可以是表达式：输出通道名取表达式文本（超长时截断到 200 字节），
+  单位按表达式推断，输出对象额外带 `expression` / `sources` / `grid`。
 - 写完直接可以再读：`tsa write ... && tsa inspect out.mf4`，数值逐位一致（有集成测试覆盖）。
 
 ## 与 TS 版的关系
@@ -140,7 +218,8 @@ tsa write run.mf4 out.mf4 -s Torque --start 3 --end 4
 - `--engine js|rust` 两个值都接受：`js`（默认）对应 TS 版的 JS 读取器身份（回报 MDF 版本号、
   按 `numberType` 决定 dtype、不输出通道注释），`rust` 对应 TS 版桥接 Rust 读取器的身份
   （不回报版本号、按 `cn_data_type` 决定 dtype、带出通道注释）。两者底层都是 `mf4_parse`。
-- 唯一新增面：`write` 命令、`schema.data.extensions`、`--help` 里的 `EXTENSIONS` 段。
+- 唯一新增面：`write` / `expr` 命令、`schema.data.extensions`、`--help` 里的 `EXTENSIONS` 段，
+  以及带 `signal` 选项的命令帮助里的 `SIGNAL EXPRESSIONS` 段。
 - 唯一有意偏离：`tsa schema --format table` 在 TS 版会抛 `TypeError`（`E_INTERNAL` / exit 1），
   Rust 版改为正常渲染表格（parity 脚本把它列为已知差异跳过）。
   其余差异视为 bug，见 [docs/requirements.md](docs/requirements.md)。

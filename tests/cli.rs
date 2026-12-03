@@ -651,7 +651,7 @@ fn schema_describes_commands_and_extensions() {
         .iter()
         .map(|command| command["name"].as_str().unwrap())
         .collect();
-    assert_eq!(extensions, vec!["write"]);
+    assert_eq!(extensions, vec!["write", "expr"]);
     assert!(payload["data"]["errorCodes"]
         .as_array()
         .unwrap()
@@ -968,4 +968,240 @@ fn write_requires_an_output_path() {
     let run = tsa(&["write", &fixture("uniform.mf4")]);
     assert_eq!(run.code, 2);
     assert_eq!(run.error_code(), "E_USAGE");
+}
+
+// ---------------------------------------------------------------- 信号表达式
+
+#[test]
+fn expression_stats_reports_sources_and_grid() {
+    let run = tsa(&["stats", &fixture("uniform.mf4"), "-s", "VehicleSpeed * 3.6"]);
+    assert_eq!(run.code, 0, "stdout: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["signal"], "VehicleSpeed * 3.6");
+    assert_eq!(payload["data"]["path"], "VehicleSpeed * 3.6");
+    assert_eq!(payload["data"]["unit"], "km/h");
+    assert_eq!(payload["data"]["expression"], "VehicleSpeed * 3.6");
+    assert_eq!(payload["data"]["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["data"]["sources"][0]["name"], "VehicleSpeed");
+    assert_eq!(payload["data"]["grid"]["mode"], "signal");
+    assert_eq!(payload["data"]["grid"]["samples"], 10000);
+    let mean = payload["data"]["mean"].as_f64().unwrap();
+    assert!((mean - 214.2062550224259).abs() < 1e-9, "mean {mean}");
+}
+
+#[test]
+fn expression_union_grid_interpolates_sparse_signals() {
+    let run = tsa(&["stats", &fixture("multigroup.mf4"), "-s", "fast - slow"]);
+    assert_eq!(run.code, 0, "stdout: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["grid"]["mode"], "union");
+    assert_eq!(payload["data"]["grid"]["samples"], 5010);
+    assert_eq!(payload["data"]["grid"]["interpolated"], Value::Bool(true));
+    assert_eq!(payload["data"]["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(payload["data"]["unit"], Value::Null);
+}
+
+#[test]
+fn expression_time_only_uses_the_primary_grid() {
+    let run = tsa(&["stats", &fixture("uniform.mf4"), "-s", "=t"]);
+    assert_eq!(run.code, 0, "stdout: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["signal"], "t");
+    assert_eq!(payload["data"]["grid"]["mode"], "primary");
+    assert_eq!(payload["data"]["sources"].as_array().unwrap().len(), 0);
+    assert_eq!(payload["data"]["first"], 0.0);
+    assert_eq!(payload["data"]["last"], 9.999);
+}
+
+#[test]
+fn expression_discrete_calculus_matches_the_definition() {
+    let run = tsa(&[
+        "read",
+        &fixture("uniform.mf4"),
+        "-s",
+        "diff(VehicleSpeed)",
+        "--max-points",
+        "0",
+        "--method",
+        "none",
+    ]);
+    assert_eq!(run.code, 0, "stdout: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["points"][0][1], Value::Null);
+    let first_diff = payload["data"]["points"][1][1].as_f64().unwrap();
+    assert!(first_diff.is_finite());
+
+    let run = tsa(&[
+        "read",
+        &fixture("uniform.mf4"),
+        "-s",
+        "integral(VehicleSpeed)",
+        "--max-points",
+        "0",
+        "--method",
+        "none",
+    ]);
+    assert_eq!(run.code, 0, "stdout: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["unit"], "km/h*s");
+    assert_eq!(payload["data"]["points"][0][1], 0.0);
+    assert!(payload["data"]["points"][1][1]
+        .as_f64()
+        .unwrap()
+        .is_finite());
+}
+
+#[test]
+fn expression_quoted_names_and_force_mode_work() {
+    let run = tsa(&[
+        "stats",
+        &fixture("quoted.csv"),
+        "-s",
+        "sig(\"Engine Speed\") * 2",
+    ]);
+    assert_eq!(run.code, 0, "stdout: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["sources"][0]["name"], "Engine Speed");
+    assert_eq!(payload["data"]["unit"], "rpm");
+
+    let run = tsa(&["stats", &fixture("uniform.mf4"), "-s", "=VehicleSpeed"]);
+    assert_eq!(run.code, 0, "stdout: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["expression"], "VehicleSpeed");
+    assert_eq!(payload["data"]["sources"][0]["name"], "VehicleSpeed");
+}
+
+#[test]
+fn expression_errors_include_kind_and_location() {
+    let syntax = tsa(&["stats", &fixture("uniform.mf4"), "-s", "VehicleSpeed +"]);
+    assert_eq!(syntax.code, 2);
+    let payload = syntax.json();
+    assert_eq!(payload["error"]["code"], "E_USAGE");
+    assert_eq!(payload["error"]["details"]["kind"], "syntax");
+    assert_eq!(payload["error"]["details"]["column"], 15);
+    assert!(payload["error"]["details"]["caret"]
+        .as_str()
+        .unwrap()
+        .contains('^'));
+
+    let function = tsa(&["stats", &fixture("uniform.mf4"), "-s", "sinn(VehicleSpeed)"]);
+    assert_eq!(function.code, 2);
+    let payload = function.json();
+    assert_eq!(payload["error"]["details"]["kind"], "unknownFunction");
+    assert!(payload["error"]["details"]["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item == "sin"));
+
+    let name = tsa(&[
+        "stats",
+        &fixture("uniform.mf4"),
+        "-s",
+        "VehicleSpeed + NoSuch",
+    ]);
+    assert_eq!(name.code, 5);
+    let payload = name.json();
+    assert_eq!(payload["error"]["code"], "E_SIGNAL_NOT_FOUND");
+    assert_eq!(payload["error"]["details"]["kind"], "unknownName");
+    assert_eq!(payload["error"]["details"]["column"], 16);
+    assert!(!payload["error"]["details"]["candidates"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let non_numeric = tsa(&["stats", &fixture("quoted.csv"), "-s", "Note * 2"]);
+    assert_eq!(non_numeric.code, 6);
+    assert_eq!(non_numeric.error_code(), "E_NOT_NUMERIC");
+
+    let non_monotonic = tsa(&["stats", &fixture("backwards.csv"), "-s", "=v"]);
+    assert_eq!(non_monotonic.code, 4);
+    let payload = non_monotonic.json();
+    assert_eq!(payload["error"]["code"], "E_PARSE");
+    assert_eq!(payload["error"]["details"]["kind"], "nonMonotonic");
+
+    let duplicate = tsa(&[
+        "stats",
+        &fixture("uniform.mf4"),
+        "-s",
+        "VehicleSpeed",
+        "-s",
+        "CoolantTemp",
+    ]);
+    assert_eq!(duplicate.code, 2);
+    let payload = duplicate.json();
+    assert_eq!(payload["error"]["details"]["kind"], "duplicateSignal");
+
+    let empty = tsa(&[
+        "stats",
+        &fixture("uniform.mf4"),
+        "-s",
+        "=t",
+        "--start",
+        "100",
+        "--end",
+        "200",
+    ]);
+    assert_eq!(empty.code, 6);
+    let payload = empty.json();
+    assert_eq!(payload["error"]["code"], "E_EMPTY");
+    assert_eq!(payload["error"]["details"]["kind"], "emptyWindow");
+}
+
+#[test]
+fn expr_command_documents_the_grammar() {
+    let run = tsa(&["expr"]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    assert_eq!(payload["command"], "expr");
+    assert!(payload["data"]["grammar"]
+        .as_str()
+        .unwrap()
+        .contains("expr :="));
+    let functions: Vec<&str> = payload["data"]["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert!(functions.contains(&"sin"));
+    assert!(functions.contains(&"deriv"));
+    assert!(functions.contains(&"integral"));
+    assert!(functions.contains(&"movmean"));
+}
+
+#[test]
+fn write_expression_round_trips_and_preserves_metadata() {
+    let dir = temp_dir();
+    let target = dir.join("expr.mf4");
+    let run = tsa(&[
+        "write",
+        &fixture("uniform.mf4"),
+        &target.to_string_lossy(),
+        "--signal",
+        "VehicleSpeed * 3.6",
+    ]);
+    assert_eq!(run.code, 0, "write failed: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["expression"], "VehicleSpeed * 3.6");
+    assert_eq!(
+        payload["data"]["output"]["channels"][0]["name"],
+        "VehicleSpeed * 3.6"
+    );
+    assert_eq!(payload["data"]["sources"][0]["name"], "VehicleSpeed");
+
+    let inspect = tsa(&["inspect", &target.to_string_lossy()]);
+    assert_eq!(inspect.code, 0);
+    assert_eq!(inspect.json()["data"]["counts"]["signals"], 1);
+
+    let read = tsa(&[
+        "read",
+        &target.to_string_lossy(),
+        "-s",
+        "VehicleSpeed * 3.6",
+        "--max-points",
+        "3",
+    ]);
+    assert_eq!(read.code, 0, "stdout: {}", read.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
 }

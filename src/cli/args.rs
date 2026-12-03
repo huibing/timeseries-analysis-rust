@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::core::errors::{usage, usage_with_hint, TsaError};
+use crate::core::errors::{usage, usage_with_hint, ErrorCode, TsaError};
 use crate::core::numeric::closest_matches;
 use crate::json::Value;
 
@@ -214,15 +214,26 @@ pub fn parse_args(argv: &[String], commands: &[CommandSpec]) -> Result<ParsedArg
 
     if let Some(name) = &command {
         if !command_names.contains(&name.as_str()) {
-            let suggestion = closest_matches(name, command_names.iter().copied(), 1)
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| {
-                    commands
-                        .first()
-                        .map(|c| c.name.to_string())
-                        .unwrap_or_default()
-                });
+            let extension_names: Vec<&str> = crate::cli::commands::extension_commands()
+                .iter()
+                .map(|command| command.name)
+                .collect();
+            let suggestion = closest_matches(
+                name,
+                command_names
+                    .iter()
+                    .copied()
+                    .filter(|name| !extension_names.contains(name)),
+                1,
+            )
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| {
+                commands
+                    .first()
+                    .map(|c| c.name.to_string())
+                    .unwrap_or_default()
+            });
             return Err(usage_with_hint(
                 format!("unknown command \"{name}\""),
                 format!("did you mean \"{suggestion}\"? run \"tsa --help\" for the command list"),
@@ -365,7 +376,7 @@ pub fn parse_args(argv: &[String], commands: &[CommandSpec]) -> Result<ParsedArg
                 }
             };
             let coerced = coerce(option, &value)?;
-            result.insert(name, coerced);
+            insert_option_value(&mut result, &name, coerced)?;
             continue;
         }
 
@@ -395,7 +406,7 @@ pub fn parse_args(argv: &[String], commands: &[CommandSpec]) -> Result<ParsedArg
                 match value {
                     Some(value) => {
                         let coerced = coerce(option, &value)?;
-                        result.insert(name.to_string(), coerced);
+                        insert_option_value(&mut result, name, coerced)?;
                     }
                     None => {
                         return Err(usage(format!("option \"-{alias}\" requires a value")));
@@ -437,6 +448,28 @@ pub fn parse_args(argv: &[String], commands: &[CommandSpec]) -> Result<ParsedArg
         help,
         version,
     })
+}
+
+fn insert_option_value(
+    result: &mut HashMap<String, Value>,
+    name: &str,
+    value: Value,
+) -> Result<(), TsaError> {
+    if name == "signal" && result.contains_key("signal") {
+        return Err(TsaError::new(
+            ErrorCode::Usage,
+            "option \"--signal\" was given more than once",
+        )
+        .with_hint(
+            "use one expression that references multiple signals, e.g. -s \"A + B\"; run separate commands for separate outputs",
+        )
+        .with_details(crate::obj! {
+            "kind" => "duplicateSignal",
+            "option" => "--signal",
+        }));
+    }
+    result.insert(name.to_string(), value);
+    Ok(())
 }
 
 fn merge_option(options: &mut Vec<OptionSpec>, option: OptionSpec) {
