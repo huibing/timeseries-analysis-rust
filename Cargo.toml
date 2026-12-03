@@ -16,8 +16,8 @@ name = "tsa"
 path = "src/main.rs"
 
 [dependencies]
-# MF4/MDF4 读写统一由 mf4_rust 提供（read + write + streaming + compression）
-mf4_parse = { path = "../mf4_rust", features = ["write", "streaming", "compression"] }
+# MF4/MDF4 读写由 crates.io 的 mf4_parse 提供（read + write + streaming + compression）
+mf4_parse = { version = "0.1.0", features = ["write", "streaming", "compression"] }
 indexmap = "2"
 chrono = "0.4"
 regex = "1"

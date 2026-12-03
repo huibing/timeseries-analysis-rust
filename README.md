@@ -3,7 +3,7 @@
 `timeseries-analysis` 的 Rust 重实现：面向 AI agent 的时间序列测量文件分析 CLI（`tsa`）。
 
 - 兼容目标：TypeScript 版 `timeseries-analysis` v0.1.0 的全部只读能力——8 个命令、JSON/table/csv/ndjson 输出、错误码与退出码，**逐字节对齐**（`elapsedMs` 除外）。
-- MF4/MDF4 读写统一走 [`mf4_rust`](../mf4_rust)（crate `mf4_parse`，启用 `write` / `streaming` / `compression`）。
+- MF4/MDF4 读写统一走 crates.io 的 [`mf4_parse`](https://crates.io/crates/mf4_parse)（启用 `write` / `streaming` / `compression`）。
 - 相对 TS 版新增 `tsa write`（把任意已支持格式的信号写成 MDF4）与 `tsa expr`（表达式语法/函数参考），见 [写 MDF4](#写-mdf4rust-扩展) 和 [信号表达式](#信号表达式rust-扩展)。
 
 ```
@@ -32,7 +32,7 @@ cargo clippy --all-targets     # 无警告
 pwsh -NoProfile -File tests\parity.ps1   # 与 JS 版逐字节对比（需要 node 和 JS 仓库）
 ```
 
-`mf4_parse` 以 path 依赖引入（`../mf4_rust`），请保持两个仓库并列。
+`mf4_parse` 从 crates.io 引入（`0.1.0`），不再需要并排放置 `mf4_rust` 仓库。
 
 ## 快速上手
 

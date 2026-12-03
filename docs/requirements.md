@@ -4,7 +4,7 @@
 
 把 TypeScript 版 `timeseries-analysis`（包内 bin `tsa`，v0.1.0）完整移植到 Rust，
 **行为等价**：同一输入产生同样的 stdout 字节、同样的 stderr 提示、同样的退出码。
-MF4/MDF4 的读取与写入统一使用 `D:\workspace\rust\mf4_rust`（crate `mf4_parse`）。
+MF4/MDF4 的读取与写入统一使用 crates.io 上的 `mf4_parse` 0.1.0。
 
 ## 2. 功能需求
 
