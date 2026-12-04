@@ -1,27 +1,24 @@
 # timeseries-analysis (Rust)
 
-`timeseries-analysis` 的 Rust 重实现：面向 AI agent 的时间序列测量文件分析 CLI（`tsa`）。
+面向 AI agent 的时间序列测量文件分析 CLI（`tsa`），支持 MDF4 / MDF3 / CSV 读取与 MDF4 写入。
 
-- 兼容目标：TypeScript 版 `timeseries-analysis` v0.1.0 的全部只读能力——8 个命令、JSON/table/csv/ndjson 输出、错误码与退出码，**逐字节对齐**（`elapsedMs` 除外）。
 - MF4/MDF4 读写统一走 crates.io 的 [`mf4_parse`](https://crates.io/crates/mf4_parse)（启用 `write` / `streaming` / `compression`）。
 - MDF3（ASAM MDF 3.00–3.30）只读支持走 crates.io 的 [`mdf3_parse`](https://crates.io/crates/mdf3_parse)。
-- 相对 TS 版新增 `tsa write`（把任意已支持格式的信号写成 MDF4）与 `tsa expr`（表达式语法/函数参考），见 [写 MDF4](#写-mdf4rust-扩展) 和 [信号表达式](#信号表达式rust-扩展)。
+- 提供 `tsa write`（把任意已支持格式的信号写成 MDF4）与 `tsa expr`（表达式语法/函数参考），见 [写 MDF4](#写-mdf4) 和 [信号表达式](#信号表达式)。
 
 ```
 src/
-  cli/       参数解析、命令实现、输出渲染、帮助、write / expr 扩展
+  cli/       参数解析、命令实现、输出渲染、帮助、write / expr
   core/      纯算法：统计、时间轴、抽稀、突变检测、数值工具、错误
   formats/   适配器注册表 + mdf4 / mdf4-rust / mdf3 / csv 四个适配器
-  ecma.rs    ECMAScript 兼容的数字→字符串（JSON 字节级对齐的关键）
+  ecma.rs    ECMAScript 风格的数字→字符串（整数、指数阈值、-0、NaN/Infinity）
   json.rs    保持插入顺序的 JSON 值 + 序列化
 tests/
   cli.rs             83 个端到端测试（真实进程，断言契约）
-  parity.ps1         JS 版 vs Rust 版逐字节对比（191 个用例，另 1 个已知差异跳过）
-  parity-mdf3.ps1    MDF3 专项逐字节对比（30 个用例，其中 2 个已知差异跳过）
-  fixtures/          两个版本共用的测试数据（含边界用例：NaN / 内嵌换行 / 尾随空字段 / TSV / 魔数伪装 / MDF3 3.00–3.30）
+  fixtures/          测试数据（含边界用例：NaN / 内嵌换行 / 尾随空字段 / TSV / 魔数伪装 / MDF3 3.00–3.30）
 docs/
   cli-spec.md          完整命令行契约
-  requirements.md      功能需求与兼容性矩阵
+  requirements.md      功能需求与实现状态
   format-adapters.md   适配器接口与格式细节
 ```
 
@@ -31,11 +28,9 @@ docs/
 cargo build --release          # 产物：target\release\tsa.exe
 cargo test                     # 76 个单元测试 + 83 个集成测试
 cargo clippy --all-targets     # 无警告
-pwsh -NoProfile -File tests\parity.ps1        # 与 JS 版逐字节对比（需要 node 和 JS 仓库）
-pwsh -NoProfile -File tests\parity-mdf3.ps1   # MDF3 专项对比（同上）
 ```
 
-`mf4_parse`（`0.1.0`）与 `mdf3_parse`（`0.1.1`）都从 crates.io 引入，不再需要并排放置 `mf4_rust` / `mdf3` 仓库。
+`mf4_parse`（`0.1.0`）与 `mdf3_parse`（`0.1.1`）都从 crates.io 引入。
 
 ## 快速上手
 
@@ -82,12 +77,13 @@ tsa signals  legacy.mdf --filter "*Temp*"
 | `read` | 采样点（默认 minmax 保极值抽稀，可 `--method stride/lttb/none`） |
 | `stats` | min/max/mean/std/rms/分位数/斜率/积分/过零 |
 | `detect` | step / spike / gap / flatline / oscillation 事件检测 + 趋势 |
-| `schema` | 自描述：命令、参数、错误码、格式（`extensions` 里是 Rust 扩展命令） |
-| `write` | **扩展**：把信号写成 MDF4 |
-| `expr` | **扩展**：表达式语法、函数表、求值规则与错误分类 |
+| `schema` | 自描述：命令、参数、错误码、格式 |
+| `write` | 把信号写成 MDF4 |
+| `expr` | 表达式语法、函数表、求值规则与错误分类 |
 
 全局选项：`--format json|table|csv|ndjson`（csv 仅 `read`）、`--pretty`、`--out <file>`、
-`--quiet`、`--absolute`、`--time-column`、`--delimiter`、`--header/--no-header`、`--engine js|rust`。
+`--quiet`、`--absolute`、`--time-column`、`--delimiter`、`--header/--no-header`、
+`--engine js|rust`（MDF4 读取器身份）。
 `describe` / `read` / `stats` / `detect` / `write` 另有 `--logic <expr>`（与 `--signal` 二选一）。
 
 完整的参数、输出字段顺序与示例见 [docs/cli-spec.md](docs/cli-spec.md)。
@@ -125,23 +121,23 @@ tsa signals  legacy.mdf --filter "*Temp*"
 | `E_INTERNAL` | 1 | 未预期异常 |
 
 数字按 ECMAScript 规则序列化（整数不带小数点、`1e+21`/`1e-7` 指数阈值、`-0` 输出 `0`、
-`NaN`/`Infinity` 输出 `null`），因此同一个文件在两个版本里得到完全相同的字节。
+`NaN`/`Infinity` 输出 `null`），保证 JSON 数字格式稳定。
 
 ## 信号名解析
 
 依次尝试：全路径（`group1.slow`）→ 精确名称 → 大小写不敏感 → 唯一前缀。都不中时返回
-`E_SIGNAL_NOT_FOUND` 并附带候选（按编辑距离、再按 `localeCompare` 排序）；前缀命中多个时返回
-`E_SIGNAL_AMBIGUOUS` 并列出全部候选。
+`E_SIGNAL_NOT_FOUND` 并附带候选（按编辑距离、再按大小写不敏感的本地化字符串顺序排序）；
+前缀命中多个时返回 `E_SIGNAL_AMBIGUOUS` 并列出全部候选。
 
-## 信号表达式（Rust 扩展）
+## 信号表达式
 
 所有接受 `--signal` 的命令（`describe` / `read` / `stats` / `detect` / `write`）都可以把
 `-s` 写成表达式。解析规则是 **原始信号优先**：
 
-1. 整个 `-s` 文本先按上面的原始通道规则解析；命中就完全走旧路径，输出逐字节不变。
+1. 整个 `-s` 文本先按上面的原始通道规则解析；命中就完全走原始通道路径。
 2. 原始通道未命中时按表达式解析。裸标识符就是通道名，规则与原始 `--signal` 相同。
 3. 文本同时也是一个通道名、但你想要表达式时，用 `=` 强制：`-s "=A+B"`。
-4. 看起来只是普通名字（不含运算符/括号/引号）的拼写错误仍返回原来的
+4. 看起来只是普通名字（不含运算符/括号/引号）的拼写错误仍返回
    `E_SIGNAL_NOT_FOUND` 和候选，不会变成语法错误。
 
 ```powershell
@@ -193,7 +189,7 @@ tsa stats run.mf4 -s "=t"                          # 强制表达式（通道也
 
 ### 错误与限制
 
-错误沿用既有错误码，用 `details.kind` 区分：`syntax`、`unknownFunction`、`badArity`、
+错误码用 `details.kind` 区分：`syntax`、`unknownFunction`、`badArity`、
 `unknownName`、`ambiguousName`、`nonNumeric`、`emptyWindow`、`noTimeAxis`、`nonMonotonic`、
 `tooComplex`、`tooManySamples`、`duplicateSignal`、`duplicateLogic`。语法/名字错误还带 `offset`、`line`、
 `column`、`caret`、`token`、`expected` / `suggestions`，可直接据此修正。
@@ -201,7 +197,7 @@ tsa stats run.mf4 -s "=t"                          # 强制表达式（通道也
 限制：表达式 ≤ 4096 字节、≤ 512 个 AST 节点、≤ 64 层嵌套、栅格 ≤ 2,000,000 个样本；
 `diff/deriv` 阶数 ≤ 64。完整机器可读版本见 `tsa expr`。
 
-## 逻辑表达式（Rust 扩展）
+## 逻辑表达式
 
 `describe` / `read` / `stats` / `detect` / `write` 还支持独立的 `--logic <expr>`
 （短别名 `-l`）。它和 `--signal` **二选一**，不能同时给出；逻辑表达式里可以使用
@@ -238,12 +234,11 @@ tsa stats run.mf4 -l "IF(abs(diff(VehicleSpeed)) > 2, 1, 0)"      # 数学运算
 `details.dialect = "logic"` 和 `details.syntax`（逻辑语法摘要）。完整机器可读版本见
 `tsa expr` 的 `logicGrammar` / `logic` 字段。
 
-`--logic` 是扩展选项：兼容命令的 `schema.commands` 保持逐字节不变，因此它不出现在
-`schema` 里；请用 `tsa stats --help` 或 `tsa expr` 查看完整说明。
+`--logic` 的完整说明见 `tsa stats --help` 或 `tsa expr`。
 
-## 写 MDF4（Rust 扩展）
+## 写 MDF4
 
-TS 版只读，这里补上了写能力（底层 `mf4_parse::writer::SimpleWriter`）：
+写 MDF4 使用 `mf4_parse::writer::SimpleWriter`：
 
 ```powershell
 # 单信号 → MDF4（DZ 压缩级别 6）
@@ -269,27 +264,6 @@ tsa write run.mf4 out.mf4 -l "IF(VehicleSpeed > 60, 1, 0)"
 - `--signal` 也可以是表达式：输出通道名取表达式文本（超长时截断到 200 字节），
   单位按表达式推断，输出对象额外带 `expression` / `sources` / `grid`。
 - 写完直接可以再读：`tsa write ... && tsa inspect out.mf4`，数值逐位一致（有集成测试覆盖）。
-
-## 与 TS 版的关系
-
-- 8 个只读命令的行为、字段顺序、错误码、退出码、table/csv/ndjson 渲染全部对齐；
-  `tests/parity.ps1` 对 stdout + stderr + 退出码逐字节验证（`elapsedMs` 归一化后完全相等）。
-  MDF3 由 `tests/parity-mdf3.ps1` 单独验证：28/28 通过，2 个已知差异跳过（见下）。
-- `--engine js|rust` 两个值都接受：`js`（默认）对应 TS 版的 JS 读取器身份（回报 MDF 版本号、
-  按 `numberType` 决定 dtype、不输出通道注释），`rust` 对应 TS 版桥接 Rust 读取器的身份
-  （不回报版本号、按 `cn_data_type` 决定 dtype、带出通道注释）。两者底层都是 `mf4_parse`；
-  MDF3 不受 `--engine` 影响（只有一种 `mdf3_parse` 读取路径）。
-- 新增面：`write` / `expr` 命令、`mdf3` 适配器、`schema.data.extensions`、`--help` 里的
-  `EXTENSIONS` 段，以及带 `signal` 选项的命令帮助里的 `SIGNAL EXPRESSIONS` 段。
-- 有意偏离：
-  - `tsa schema --format table`：TS 版会抛 `TypeError`（`E_INTERNAL` / exit 1），Rust 版正常渲染表格
-    （parity 脚本列为已知差异跳过）。
-  - MDF3 的身份：Rust 版用独立适配器报 `format: "mdf3"` / `formatName: "ASAM MDF3"`，
-    TS 版（`mdf-reader`）沿用 `mdf4` 身份；parity-mdf3 脚本归一化这两个字段后再逐字节比较。
-  - MDF3 的 `STRING` / `BYTEARRAY` 通道：Rust 版按契约报 `numeric=false`，TS 版会当成数值通道
-    读出全 0；相关用例列为已知差异跳过。3.00/3.10 没有绝对时间字段，`startTime` 为 `null`
-    （与 TS 版一致）。
-  其余差异视为 bug，见 [docs/requirements.md](docs/requirements.md)。
 
 ## 许可
 
