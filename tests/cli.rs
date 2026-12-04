@@ -521,6 +521,340 @@ fn invalid_engine_is_a_usage_error() {
     assert_eq!(run.error_code(), "E_USAGE");
 }
 
+// ---------------------------------------------------------------- MDF3 读取
+
+#[test]
+fn mdf3_inspect_reports_version_and_counts() {
+    let run = tsa(&["inspect", &fixture("basic_330.mdf")]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    assert_eq!(payload["data"]["file"]["format"], "mdf3");
+    assert_eq!(payload["data"]["file"]["formatVersion"], "3.30");
+    assert_eq!(payload["data"]["file"]["formatName"], "ASAM MDF3");
+    assert_eq!(
+        payload["data"]["file"]["startTime"],
+        "1980-01-01T00:00:00.000Z"
+    );
+    assert_eq!(payload["data"]["counts"]["dataGroups"], 1);
+    assert_eq!(payload["data"]["counts"]["channelGroups"], 1);
+    assert_eq!(payload["data"]["counts"]["channels"], 6);
+    assert_eq!(payload["data"]["counts"]["signals"], 5);
+    assert_eq!(payload["data"]["counts"]["timeChannels"], 1);
+    assert_eq!(payload["data"]["counts"]["samples"], 5);
+    assert_eq!(payload["data"]["timeAxis"]["start"], 0.0);
+    assert_eq!(payload["data"]["timeAxis"]["end"], 0.4);
+    assert_eq!(payload["data"]["timeAxis"]["unit"], "s");
+    assert_eq!(payload["data"]["groups"][0]["name"], Value::Null);
+    assert_eq!(payload["data"]["groups"][0]["timeChannel"], "time");
+    assert_eq!(payload["meta"]["format"], "mdf3");
+}
+
+#[test]
+fn mdf3_read_applies_conversions_and_units() {
+    let run = tsa(&[
+        "read",
+        &fixture("basic_330.mdf"),
+        "-s",
+        "temp",
+        "--method",
+        "none",
+    ]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    assert_eq!(payload["data"]["unit"], "degC");
+    assert_eq!(payload["data"]["total"], 5);
+    let values: Vec<f64> = payload["data"]["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| point[1].as_f64().unwrap())
+        .collect();
+    assert_eq!(values, vec![20.0, 20.5, 21.0, 21.5, 22.0]);
+
+    // LINEAR 转换：phys = b + a * raw
+    let run = tsa(&[
+        "read",
+        &fixture("basic_330.mdf"),
+        "-s",
+        "scaled",
+        "--method",
+        "none",
+    ]);
+    let payload = run.json();
+    assert_eq!(payload["data"]["unit"], "V");
+    let values: Vec<f64> = payload["data"]["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| point[1].as_f64().unwrap())
+        .collect();
+    assert_eq!(values, vec![-1.0, 0.25, 1.5, 2.75, 4.0]);
+}
+
+#[test]
+fn mdf3_stats_match_the_samples() {
+    let run = tsa(&["stats", &fixture("basic_330.mdf"), "-s", "temp"]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    assert_eq!(payload["data"]["count"], 5);
+    assert_eq!(payload["data"]["min"], 20.0);
+    assert_eq!(payload["data"]["max"], 22.0);
+    assert_eq!(payload["data"]["mean"], 21.0);
+}
+
+#[test]
+fn mdf3_multiple_data_groups_are_qualified() {
+    let run = tsa(&["inspect", &fixture("multidg_330.mdf")]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    assert_eq!(payload["data"]["counts"]["dataGroups"], 3);
+    assert_eq!(payload["data"]["counts"]["channelGroups"], 3);
+    assert_eq!(payload["data"]["counts"]["channels"], 6);
+    assert_eq!(payload["data"]["counts"]["signals"], 3);
+    assert_eq!(payload["data"]["counts"]["timeChannels"], 3);
+    assert_eq!(payload["data"]["counts"]["samples"], 6);
+
+    let run = tsa(&[
+        "read",
+        &fixture("multidg_330.mdf"),
+        "-s",
+        "group1.slow",
+        "--method",
+        "none",
+    ]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    assert_eq!(payload["data"]["path"], "group1.slow");
+    assert_eq!(payload["data"]["total"], 2);
+    let values: Vec<f64> = payload["data"]["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| point[1].as_f64().unwrap())
+        .collect();
+    assert_eq!(values, vec![0.0, 1.0]);
+}
+
+#[test]
+fn mdf3_30_header_has_no_absolute_start_time() {
+    let run = tsa(&["inspect", &fixture("header_300.mdf")]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    assert_eq!(payload["data"]["file"]["format"], "mdf3");
+    assert_eq!(payload["data"]["file"]["formatVersion"], "3.00");
+    assert_eq!(payload["data"]["file"]["startTime"], Value::Null);
+    let names: Vec<&str> = payload["data"]["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|signal| signal.as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["value", "flag"]);
+}
+
+#[test]
+fn mdf3_text_conversion_channels_are_not_numeric() {
+    let run = tsa(&["signals", &fixture("basic_330.mdf"), "--filter", "state"]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    let signal = &payload["data"]["signals"][0];
+    assert_eq!(signal["name"], "state");
+    assert_eq!(signal["numeric"], Value::Bool(false));
+    // dtype 仍按 numberType 规则（位宽 <= 53 的整数是 float64）
+    assert_eq!(signal["dtype"], "float64");
+
+    let run = tsa(&["stats", &fixture("basic_330.mdf"), "-s", "state"]);
+    assert_eq!(run.code, 6);
+    assert_eq!(run.error_code(), "E_NOT_NUMERIC");
+}
+
+#[test]
+fn mdf3_dtype_follows_the_number_type() {
+    let run = tsa(&["signals", &fixture("types_330.mdf"), "--no-stats"]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    let signal = |name: &str| {
+        payload["data"]["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|signal| signal["name"] == name)
+            .unwrap_or_else(|| panic!("missing signal {name}"))
+            .clone()
+    };
+    assert_eq!(signal("u8")["dtype"], "float64");
+    assert_eq!(signal("u32")["dtype"], "float64");
+    assert_eq!(signal("u64")["dtype"], "uint64");
+    assert_eq!(signal("i64")["dtype"], "int64");
+    assert_eq!(signal("f32")["dtype"], "float64");
+    assert_eq!(signal("str")["numeric"], Value::Bool(false));
+    assert_eq!(signal("bytes")["numeric"], Value::Bool(false));
+
+    let run = tsa(&[
+        "read",
+        &fixture("types_330.mdf"),
+        "-s",
+        "u64",
+        "--method",
+        "none",
+    ]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    let values: Vec<f64> = payload["data"]["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| point[1].as_f64().unwrap())
+        .collect();
+    assert_eq!(values, vec![0.0, 1.0, 1099511627776.0, 9007199254740992.0]);
+}
+
+#[test]
+fn mdf3_bitfields_are_decoded() {
+    for (signal, expected) in [
+        ("flag_a", vec![1.0, 0.0, 1.0, 0.0]),
+        ("flag_b", vec![5.0, 2.0, 7.0, 1.0]),
+        ("nibble", vec![10.0, 5.0, 15.0, 0.0]),
+        ("u12", vec![291.0, 4095.0, 0.0, 2748.0]),
+        ("i4", vec![-1.0, 7.0, -8.0, 0.0]),
+        ("be_u16", vec![4660.0, 65535.0, 1.0, 32768.0]),
+    ] {
+        let run = tsa(&[
+            "read",
+            &fixture("bitfields_330.mdf"),
+            "-s",
+            signal,
+            "--method",
+            "none",
+        ]);
+        assert_eq!(run.code, 0, "{signal}: {}", run.stdout);
+        let payload = run.json();
+        let values: Vec<f64> = payload["data"]["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| point[1].as_f64().unwrap())
+            .collect();
+        assert_eq!(values, expected, "{signal}");
+    }
+}
+
+#[test]
+fn mdf3_unsorted_data_groups_use_record_ids() {
+    let run = tsa(&["inspect", &fixture("unsorted_330.mdf")]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    assert_eq!(payload["data"]["counts"]["dataGroups"], 1);
+    assert_eq!(payload["data"]["counts"]["channelGroups"], 2);
+
+    let run = tsa(&[
+        "read",
+        &fixture("unsorted_330.mdf"),
+        "-s",
+        "a_u16",
+        "--method",
+        "none",
+    ]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    let values: Vec<f64> = payload["data"]["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| point[1].as_f64().unwrap())
+        .collect();
+    assert_eq!(values, vec![10.0, 20.0, 30.0]);
+
+    let run = tsa(&[
+        "read",
+        &fixture("unsorted_330.mdf"),
+        "-s",
+        "b_f32",
+        "--method",
+        "none",
+    ]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    let values: Vec<f64> = payload["data"]["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| point[1].as_f64().unwrap())
+        .collect();
+    assert_eq!(values, vec![1.5, 2.5]);
+}
+
+#[test]
+fn mdf3_magic_bytes_beat_a_misleading_extension() {
+    let dir = temp_dir();
+    let path = dir.join("liar.csv");
+    std::fs::copy(fixture("basic_330.mdf"), &path).expect("copy fixture");
+    let run = tsa(&["inspect", &path.to_string_lossy()]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    assert_eq!(payload["data"]["file"]["format"], "mdf3");
+    assert_eq!(payload["data"]["file"]["formatName"], "ASAM MDF3");
+    assert_eq!(payload["data"]["counts"]["signals"], 5);
+}
+
+#[test]
+fn mdf3_unsupported_version_is_rejected() {
+    let dir = temp_dir();
+    let path = dir.join("mdf340.mdf");
+    let mut bytes = std::fs::read(fixture("basic_330.mdf")).expect("read fixture");
+    bytes[8..16].copy_from_slice(b"3.40    ");
+    bytes[28..30].copy_from_slice(&340u16.to_le_bytes());
+    std::fs::write(&path, &bytes).expect("write fixture");
+    let run = tsa(&["inspect", &path.to_string_lossy()]);
+    assert_eq!(run.code, 4);
+    assert_eq!(run.error_code(), "E_UNSUPPORTED_FORMAT");
+    assert!(
+        run.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("3.40"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn write_converts_mdf3_to_mdf4() {
+    let dir = temp_dir();
+    let out = dir.join("from-mdf3.mf4");
+    let run = tsa(&[
+        "write",
+        &fixture("basic_330.mdf"),
+        &out.to_string_lossy(),
+        "-s",
+        "temp",
+        "--compression",
+        "0",
+    ]);
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["file"]["format"], "mdf3");
+    assert_eq!(payload["data"]["output"]["format"], "mdf4");
+
+    let run = tsa(&[
+        "read",
+        &out.to_string_lossy(),
+        "-s",
+        "temp",
+        "--method",
+        "none",
+    ]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    let values: Vec<f64> = payload["data"]["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| point[1].as_f64().unwrap())
+        .collect();
+    assert_eq!(values, vec![20.0, 20.5, 21.0, 21.5, 22.0]);
+}
+
 // ---------------------------------------------------------------- CSV
 
 #[test]
@@ -670,7 +1004,7 @@ fn formats_lists_the_registered_adapters() {
         .iter()
         .map(|format| format["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["mdf4", "mdf4-rust", "csv"]);
+    assert_eq!(ids, vec!["mdf4", "mdf4-rust", "mdf3", "csv"]);
 }
 
 #[test]

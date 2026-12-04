@@ -35,7 +35,7 @@
 | `--time-column` | string | – | CSV 时间列（列名或 0 基序号） |
 | `--delimiter` | string | – | CSV 分隔符（默认自动探测） |
 | `--header` | bool | `true` | CSV 首行是否表头（`--no-header` 关闭） |
-| `--engine` | string | `js` | MDF4 解析引擎身份：`js` 或 `rust` |
+| `--engine` | string | `js` | MDF4 解析引擎身份：`js` 或 `rust`（MDF3 只有一条读取路径，不受影响） |
 
 `--start` / `--end` 接受秒数（`3`、`1.5`）或 ISO-8601（`2026-01-02T03:04:05Z`；只有日期时按 UTC，
 无时区时按本地时区）。
@@ -52,7 +52,11 @@ tsa formats
   "experimental":false}]}
 ```
 
-`data.formats` 按适配器注册顺序：`mdf4`、`mdf4-rust`、`csv`。
+`data.formats` 按适配器注册顺序：`mdf4`、`mdf4-rust`、`mdf3`、`csv`。
+
+MDF3（3.00–3.30）与 MDF4 共用 `.mdf` 扩展名，按 ID 块版本号分流：`format` 报 `mdf3`，
+`formatName` 报 `ASAM MDF3`，`formatVersion` 报 `3.30` 之类的版本字符串。MDF3 为只读格式
+（`compressed=false`）；`tsa write` 可以读取 MDF3，但输出固定为 MDF4。
 
 ## `inspect`
 

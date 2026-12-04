@@ -649,6 +649,7 @@ pub fn file_info(file: &dyn SeriesFile) -> Value {
 pub fn format_name(file: &dyn SeriesFile) -> String {
     match file.format_id() {
         "mdf4" => "ASAM MDF4".to_string(),
+        "mdf3" => "ASAM MDF3".to_string(),
         "csv" => "CSV".to_string(),
         other => other.to_string(),
     }

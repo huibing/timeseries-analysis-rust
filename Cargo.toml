@@ -3,7 +3,7 @@ name = "timeseries-analysis"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
-description = "Agent-friendly CLI for time-series measurement files (MDF4/MF4, CSV)"
+description = "Agent-friendly CLI for time-series measurement files (MDF4/MF4, MDF3, CSV)"
 license = "MIT"
 readme = "README.md"
 
@@ -18,6 +18,8 @@ path = "src/main.rs"
 [dependencies]
 # MF4/MDF4 读写由 crates.io 的 mf4_parse 提供（read + write + streaming + compression）
 mf4_parse = { version = "0.1.0", features = ["write", "streaming", "compression"] }
+# MDF3（ASAM MDF 3.00–3.30）读取由 crates.io 的 mdf3_parse 提供（只读）
+mdf3_parse = "0.1.1"
 indexmap = "2"
 chrono = "0.4"
 regex = "1"

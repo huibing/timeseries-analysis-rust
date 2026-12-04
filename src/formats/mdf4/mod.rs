@@ -6,7 +6,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -14,6 +13,7 @@ use mf4_parse::{DataValue, Mf4Wrapper};
 
 use crate::core::errors::{ErrorCode, TsaError};
 use crate::core::time_axis::{compute_time_axis, slice_bounds};
+use crate::formats::id_block::{is_mdf3_head, is_mdf_magic, read_id_block};
 use crate::formats::types::{
     ChannelInfo, ChannelRole, ChannelStats, DType, FormatAdapter, FormatCapabilities, GroupInfo,
     OpenOptions, ReadChannelOptions, SeriesData, SeriesFile, SniffContext,
@@ -78,17 +78,19 @@ impl Mdf4File {
             .with_hint("the file may be corrupt, or use an unsupported compression/feature"));
         }
         if version_number < 400 {
-            // MDF3：TS 版通过 mdf-reader 的 v3 读取器支持，Rust 版只支持 MDF4
+            // MDF3 由独立的 `mdf3` 适配器处理（mdf3_parse），这里只兜底直接 open 的调用。
             return Err(TsaError::new(
                 ErrorCode::UnsupportedFormat,
                 format!(
-                    "MDF version {} is not supported",
+                    "MDF version {} is not supported by the MDF4 adapter",
                     format_version
                         .clone()
                         .unwrap_or_else(|| version_number.to_string())
                 ),
             )
-            .with_hint("only ASAM MDF 4.x files are supported"));
+            .with_hint(
+                "this adapter reads ASAM MDF 4.x files; MDF 3.x files use the mdf3 adapter",
+            ));
         }
 
         let wrapper = match crate::util::catch_panic_silently(|| {
@@ -346,57 +348,6 @@ impl Mdf4File {
             }
         }
     }
-}
-
-fn read_id_block(path: &str) -> Result<(Option<String>, u16), TsaError> {
-    const CORRUPT_HINT: &str = "the file may be corrupt, or use an unsupported compression/feature";
-    let mut file = fs::File::open(path).map_err(|error| {
-        TsaError::new(ErrorCode::FileNotFound, format!("file not found: {path}"))
-            .with_hint(error.to_string())
-    })?;
-    let mut header = [0u8; 64];
-    let mut filled = 0usize;
-    while filled < header.len() {
-        match file.read(&mut header[filled..]) {
-            Ok(0) => break,
-            Ok(read) => filled += read,
-            Err(error) => {
-                return Err(TsaError::new(
-                    ErrorCode::Parse,
-                    format!("cannot read \"{path}\": {error}"),
-                ))
-            }
-        }
-    }
-    // 与 JS 读取器 deserializeId 的校验顺序与文案保持一致
-    if filled < header.len() {
-        return Err(TsaError::new(
-            ErrorCode::Parse,
-            format!(
-                "failed to open MDF file: Invalid length ID header ({filled} bytes, expected {})",
-                header.len()
-            ),
-        )
-        .with_hint(CORRUPT_HINT));
-    }
-    let magic: String = header[0..8].iter().map(|byte| *byte as char).collect();
-    if magic != "MDF     " && magic != "UnFinMF " {
-        return Err(TsaError::new(
-            ErrorCode::Parse,
-            format!("failed to open MDF file: Invalid ID header: {magic}"),
-        )
-        .with_hint(CORRUPT_HINT));
-    }
-    let version_text = String::from_utf8_lossy(&header[8..16]).trim().to_string();
-    let version_number = u16::from_le_bytes([header[28], header[29]]);
-    Ok((
-        if version_text.is_empty() {
-            None
-        } else {
-            Some(version_text)
-        },
-        version_number,
-    ))
 }
 
 /// dtype 映射按「引擎身份」区分：
@@ -695,11 +646,12 @@ impl FormatAdapter for Mdf4Adapter {
     }
 
     fn sniff(&self, head: &[u8], ctx: &SniffContext<'_>) -> f64 {
-        if head.len() >= 8 {
-            let header = String::from_utf8_lossy(&head[0..8]).to_string();
-            if header == "MDF     " || header == "UnFinMF " {
-                return 1.0;
+        if is_mdf_magic(head) {
+            // 3.x 由 `mdf3` 适配器处理；这里让出优先级，避免 MDF3 落到本适配器。
+            if is_mdf3_head(head) {
+                return 0.0;
             }
+            return 1.0;
         }
         let extension = Path::new(ctx.path)
             .extension()
@@ -756,11 +708,11 @@ impl FormatAdapter for Mdf4RustAdapter {
         if std::env::var("TSA_MF4_ENGINE").as_deref() != Ok("rust") {
             return 0.0;
         }
-        if head.len() >= 8 {
-            let header = String::from_utf8_lossy(&head[0..8]).to_string();
-            if header == "MDF     " || header == "UnFinMF " {
-                return 1.5;
+        if is_mdf_magic(head) {
+            if is_mdf3_head(head) {
+                return 0.0;
             }
+            return 1.5;
         }
         let extension = Path::new(ctx.path)
             .extension()

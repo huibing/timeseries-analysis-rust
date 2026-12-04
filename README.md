@@ -4,19 +4,21 @@
 
 - 兼容目标：TypeScript 版 `timeseries-analysis` v0.1.0 的全部只读能力——8 个命令、JSON/table/csv/ndjson 输出、错误码与退出码，**逐字节对齐**（`elapsedMs` 除外）。
 - MF4/MDF4 读写统一走 crates.io 的 [`mf4_parse`](https://crates.io/crates/mf4_parse)（启用 `write` / `streaming` / `compression`）。
+- MDF3（ASAM MDF 3.00–3.30）只读支持走 crates.io 的 [`mdf3_parse`](https://crates.io/crates/mdf3_parse)。
 - 相对 TS 版新增 `tsa write`（把任意已支持格式的信号写成 MDF4）与 `tsa expr`（表达式语法/函数参考），见 [写 MDF4](#写-mdf4rust-扩展) 和 [信号表达式](#信号表达式rust-扩展)。
 
 ```
 src/
   cli/       参数解析、命令实现、输出渲染、帮助、write / expr 扩展
   core/      纯算法：统计、时间轴、抽稀、突变检测、数值工具、错误
-  formats/   适配器注册表 + mdf4 / mdf4-rust / csv 三个适配器
+  formats/   适配器注册表 + mdf4 / mdf4-rust / mdf3 / csv 四个适配器
   ecma.rs    ECMAScript 兼容的数字→字符串（JSON 字节级对齐的关键）
   json.rs    保持插入顺序的 JSON 值 + 序列化
 tests/
-  cli.rs        63 个端到端测试（真实进程，断言契约）
-  parity.ps1    JS 版 vs Rust 版逐字节对比（191 个用例，另 1 个已知差异跳过）
-  fixtures/     两个版本共用的测试数据（含边界用例：NaN / 内嵌换行 / 尾随空字段 / TSV / 魔数伪装）
+  cli.rs             75 个端到端测试（真实进程，断言契约）
+  parity.ps1         JS 版 vs Rust 版逐字节对比（191 个用例，另 1 个已知差异跳过）
+  parity-mdf3.ps1    MDF3 专项逐字节对比（30 个用例，其中 2 个已知差异跳过）
+  fixtures/          两个版本共用的测试数据（含边界用例：NaN / 内嵌换行 / 尾随空字段 / TSV / 魔数伪装 / MDF3 3.00–3.30）
 docs/
   cli-spec.md          完整命令行契约
   requirements.md      功能需求与兼容性矩阵
@@ -27,12 +29,13 @@ docs/
 
 ```powershell
 cargo build --release          # 产物：target\release\tsa.exe
-cargo test                     # 63 个单元测试 + 63 个集成测试
+cargo test                     # 68 个单元测试 + 75 个集成测试
 cargo clippy --all-targets     # 无警告
-pwsh -NoProfile -File tests\parity.ps1   # 与 JS 版逐字节对比（需要 node 和 JS 仓库）
+pwsh -NoProfile -File tests\parity.ps1        # 与 JS 版逐字节对比（需要 node 和 JS 仓库）
+pwsh -NoProfile -File tests\parity-mdf3.ps1   # MDF3 专项对比（同上）
 ```
 
-`mf4_parse` 从 crates.io 引入（`0.1.0`），不再需要并排放置 `mf4_rust` 仓库。
+`mf4_parse`（`0.1.0`）与 `mdf3_parse`（`0.1.1`）都从 crates.io 引入，不再需要并排放置 `mf4_rust` / `mdf3` 仓库。
 
 ## 快速上手
 
@@ -58,6 +61,14 @@ tsa inspect  log.csv --delimiter ";" --time-column timestamp
 tsa read     log.csv -s "Engine Speed" --format table
 ```
 
+MDF3（3.00 / 3.10 / 3.20 / 3.30）与 MDF4 共用 `.mdf` 扩展名，按 ID 块里的版本号自动分流：
+
+```powershell
+tsa inspect  legacy.mdf                    # format: "mdf3", formatVersion: "3.30"
+tsa read     legacy.mdf -s temp --format table
+tsa signals  legacy.mdf --filter "*Temp*"
+```
+
 ## 命令
 
 | 命令 | 作用 |
@@ -78,9 +89,11 @@ tsa read     log.csv -s "Engine Speed" --format table
 
 完整的参数、输出字段顺序与示例见 [docs/cli-spec.md](docs/cli-spec.md)。
 
-格式支持：MDF4（`.mf4`/`.mdf`，含压缩块与多 channel group）与 CSV（`.csv`/`.tsv`/`.txt`，
-自动识别分隔符、表头、时间列与时间单位）。MDF3 不支持（`mf4_parse` 只解析 4.x，
-返回 `E_UNSUPPORTED_FORMAT`）；TS 版通过 `mdf-reader` 的 v3 读取器可读 MDF3。
+格式支持：MDF4（`.mf4`/`.mdf`，含压缩块与多 channel group）、MDF3（`.mdf`，以及任何扩展名，
+只要 ID 块版本号是 300–330；含多 data group、记录 ID、位域与 CC 转换，只读）与 CSV
+（`.csv`/`.tsv`/`.txt`，自动识别分隔符、表头、时间列与时间单位）。MDF3 没有压缩与 VLSD，
+读取由 `mdf3_parse` 完成；`tsa formats` 会列出 `mdf3` 适配器。探测规则是**魔数优先**：
+扩展名是 `.csv`/`.dat` 但内容是 MDF3 也能正确识别，反之 `.mdf` 里装 CSV 会走 CSV 适配器。
 
 ## 输出契约
 
@@ -215,13 +228,21 @@ tsa write run.mf4 out.mf4 -s "VehicleSpeed * 3.6"
 
 - 8 个只读命令的行为、字段顺序、错误码、退出码、table/csv/ndjson 渲染全部对齐；
   `tests/parity.ps1` 对 stdout + stderr + 退出码逐字节验证（`elapsedMs` 归一化后完全相等）。
+  MDF3 由 `tests/parity-mdf3.ps1` 单独验证：28/28 通过，2 个已知差异跳过（见下）。
 - `--engine js|rust` 两个值都接受：`js`（默认）对应 TS 版的 JS 读取器身份（回报 MDF 版本号、
   按 `numberType` 决定 dtype、不输出通道注释），`rust` 对应 TS 版桥接 Rust 读取器的身份
-  （不回报版本号、按 `cn_data_type` 决定 dtype、带出通道注释）。两者底层都是 `mf4_parse`。
-- 唯一新增面：`write` / `expr` 命令、`schema.data.extensions`、`--help` 里的 `EXTENSIONS` 段，
-  以及带 `signal` 选项的命令帮助里的 `SIGNAL EXPRESSIONS` 段。
-- 唯一有意偏离：`tsa schema --format table` 在 TS 版会抛 `TypeError`（`E_INTERNAL` / exit 1），
-  Rust 版改为正常渲染表格（parity 脚本把它列为已知差异跳过）。
+  （不回报版本号、按 `cn_data_type` 决定 dtype、带出通道注释）。两者底层都是 `mf4_parse`；
+  MDF3 不受 `--engine` 影响（只有一种 `mdf3_parse` 读取路径）。
+- 新增面：`write` / `expr` 命令、`mdf3` 适配器、`schema.data.extensions`、`--help` 里的
+  `EXTENSIONS` 段，以及带 `signal` 选项的命令帮助里的 `SIGNAL EXPRESSIONS` 段。
+- 有意偏离：
+  - `tsa schema --format table`：TS 版会抛 `TypeError`（`E_INTERNAL` / exit 1），Rust 版正常渲染表格
+    （parity 脚本列为已知差异跳过）。
+  - MDF3 的身份：Rust 版用独立适配器报 `format: "mdf3"` / `formatName: "ASAM MDF3"`，
+    TS 版（`mdf-reader`）沿用 `mdf4` 身份；parity-mdf3 脚本归一化这两个字段后再逐字节比较。
+  - MDF3 的 `STRING` / `BYTEARRAY` 通道：Rust 版按契约报 `numeric=false`，TS 版会当成数值通道
+    读出全 0；相关用例列为已知差异跳过。3.00/3.10 没有绝对时间字段，`startTime` 为 `null`
+    （与 TS 版一致）。
   其余差异视为 bug，见 [docs/requirements.md](docs/requirements.md)。
 
 ## 许可

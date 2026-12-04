@@ -33,7 +33,7 @@ $backwards = Join-Path $fx 'backwards.csv'
 $missing = Join-Path $fx 'does-not-exist.mf4'
 
 $cases = @(
-    @('formats')
+    @('formats'),
     @('schema'),
     @('--version'),
     @('--help'),
@@ -250,6 +250,17 @@ function StripExtensions([string]$text) {
     return $text
 }
 
+# Rust 版新增的 mdf3 适配器会出现在 formats / schema 里；对比时去掉这个条目。
+function StripMdf3([string]$text) {
+    # 紧凑 JSON（formats / schema / ndjson）
+    $text = $text -replace ',\{"id":"mdf3",(?:[^{}]|\{[^{}]*\})*\}', ''
+    # table 行
+    $text = $text -replace '(?m)^mdf3[ \t].*\r?\n?', ''
+    # pretty JSON：按缩进匹配整个对象（含尾随逗号）
+    $text = $text -replace '(?ms)^([ \t]*)\{\r?\n[ \t]*"id": "mdf3",.*?\r?\n\1\},?\r?\n', ''
+    return $text
+}
+
 foreach ($case in $cases) {
     $label = ($case -join ' ')
     if ($Filter -ne '' -and $label -notlike "*$Filter*") { continue }
@@ -269,9 +280,9 @@ foreach ($case in $cases) {
     Remove-Item $jsErrFile, $rsErrFile -ErrorAction SilentlyContinue
 
     $a = Normalize ($jsOut -join "`n")
-    $b = StripExtensions (Normalize ($rsOut -join "`n"))
+    $b = StripMdf3 (StripExtensions (Normalize ($rsOut -join "`n")))
     $aErr = Normalize $jsErr
-    $bErr = StripExtensions (Normalize $rsErr)
+    $bErr = StripMdf3 (StripExtensions (Normalize $rsErr))
 
     if ($jsCode -eq $rsCode -and $a -eq $b -and $aErr -eq $bErr) {
         $pass++
@@ -325,7 +336,7 @@ foreach ($case in $fileCases) {
     & node $js @case --out $jsFile 2>$null | Out-Null
     & $rs @case --out $rsFile 2>$null | Out-Null
     $jsText = Normalize ([System.IO.File]::ReadAllText($jsFile))
-    $rsText = StripExtensions (Normalize ([System.IO.File]::ReadAllText($rsFile)))
+    $rsText = StripMdf3 (StripExtensions (Normalize ([System.IO.File]::ReadAllText($rsFile))))
     if ($jsText -eq $rsText) {
         $pass++
     } else {
