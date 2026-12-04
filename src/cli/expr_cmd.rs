@@ -6,9 +6,27 @@
 use crate::cli::args::{CommandResult, CommandSpec, RunContext};
 use crate::core::errors::TsaError;
 use crate::core::expr::{
-    FUNCTIONS, MAX_DEPTH, MAX_EXPRESSION_BYTES, MAX_GRID_SAMPLES, MAX_NODES, MAX_ORDER,
+    FunctionKind, FunctionSpec, FUNCTIONS, MAX_DEPTH, MAX_EXPRESSION_BYTES, MAX_GRID_SAMPLES,
+    MAX_NODES, MAX_ORDER,
 };
 use crate::json::Value;
+
+fn function_value(function: &FunctionSpec) -> Value {
+    let arity = if function.max_args == usize::MAX {
+        format!("{}+", function.min_args)
+    } else if function.min_args == function.max_args {
+        format!("{}", function.min_args)
+    } else {
+        format!("{}..{}", function.min_args, function.max_args)
+    };
+    crate::obj! {
+        "name" => function.name,
+        "signature" => function.signature,
+        "arity" => arity,
+        "kind" => function.kind.as_str(),
+        "description" => function.description,
+    }
+}
 
 pub fn expr_command() -> CommandSpec {
     CommandSpec {
@@ -62,31 +80,37 @@ fn expr_run(_ctx: &RunContext) -> Result<CommandResult, TsaError> {
 
     let functions: Vec<Value> = FUNCTIONS
         .iter()
-        .map(|function| {
-            let arity = if function.max_args == usize::MAX {
-                format!("{}+", function.min_args)
-            } else if function.min_args == function.max_args {
-                format!("{}", function.min_args)
-            } else {
-                format!("{}..{}", function.min_args, function.max_args)
-            };
-            crate::obj! {
-                "name" => function.name,
-                "signature" => function.signature,
-                "arity" => arity,
-                "kind" => function.kind.as_str(),
-                "description" => function.description,
-            }
-        })
+        .filter(|function| !matches!(function.kind, FunctionKind::Logic(_)))
+        .map(function_value)
         .collect();
+
+    let logic_functions: Vec<Value> = FUNCTIONS
+        .iter()
+        .filter(|function| matches!(function.kind, FunctionKind::Logic(_)))
+        .map(function_value)
+        .collect();
+
+    let logic_operators: Vec<Value> = vec![
+        crate::obj! { "token" => "==", "precedence" => 4, "associativity" => "none", "description" => "相等（注意不是单个 =）" },
+        crate::obj! { "token" => "!=", "precedence" => 4, "associativity" => "none", "description" => "不等" },
+        crate::obj! { "token" => "<", "precedence" => 4, "associativity" => "none", "description" => "小于" },
+        crate::obj! { "token" => "<=", "precedence" => 4, "associativity" => "none", "description" => "小于等于" },
+        crate::obj! { "token" => ">", "precedence" => 4, "associativity" => "none", "description" => "大于" },
+        crate::obj! { "token" => ">=", "precedence" => 4, "associativity" => "none", "description" => "大于等于" },
+        crate::obj! { "token" => "NOT", "aliases" => Value::Arr(vec![Value::from("!")]), "precedence" => 3, "associativity" => "right", "description" => "逻辑非；低于比较，NOT a > 0 = NOT (a > 0)" },
+        crate::obj! { "token" => "AND", "aliases" => Value::Arr(vec![Value::from("&&")]), "precedence" => 2, "associativity" => "left", "description" => "逻辑与；结果 1/0" },
+        crate::obj! { "token" => "OR", "aliases" => Value::Arr(vec![Value::from("||")]), "precedence" => 1, "associativity" => "left", "description" => "逻辑或；结果 1/0" },
+    ];
 
     let data = crate::obj! {
         "grammar" => crate::cli::signal_expr::EXPRESSION_SYNTAX,
+        "logicGrammar" => crate::cli::signal_expr::LOGIC_SYNTAX,
         "mode" => crate::obj! {
             "rawFirst" => "整个 -s 文本先按原始通道规则解析（全路径 → 精确名 → 大小写不敏感 → 唯一前缀）；命中时行为与旧版完全一致",
             "forceExpression" => "以 = 开头强制按表达式解析，例如 -s \"=A+B\"；用于文本同时也是一个通道名的情况",
             "fallback" => "原始通道未命中时才按表达式解析；若文本看起来只是普通名字，仍报 E_SIGNAL_NOT_FOUND 并给出候选",
             "multipleSignals" => "一个表达式可以引用任意多个信号；重复给出 -s 会报 E_USAGE，请分别调用命令获取多个输出",
+            "logic" => "--logic 是独立的逻辑表达式入口，与 --signal 二选一；它没有原始通道优先规则，总是按逻辑方言解析",
         },
         "channelReference" => crate::obj! {
             "bare" => "VehicleSpeed、group1.slow（字母/下划线开头，可含字母、数字、下划线、点）",
@@ -96,11 +120,32 @@ fn expr_run(_ctx: &RunContext) -> Result<CommandResult, TsaError> {
                 Value::from("t"), Value::from("time"), Value::from("dt"),
                 Value::from("pi"), Value::from("e"), Value::from("tau"),
             ]),
-            "reservedChannelHint" => "原始信号优先：文件里通常有 time 通道，-s time 会命中原始通道；时间变量用 -s t 或 -s \"=time\"；通道本身叫 t 时用 sig(\"t\")",
+            "reservedLogic" => Value::Arr(vec![
+                Value::from("AND"), Value::from("OR"), Value::from("NOT"), Value::from("IF"),
+            ]),
+            "reservedChannelHint" => "原始信号优先：文件里通常有 time 通道，-s time 会命中原始通道；时间变量用 -s t 或 -s \"=time\"；通道本身叫 t 时用 sig(\"t\")；--logic 下 AND/OR/NOT/IF 是保留字，通道同名时用 sig(\"...\")",
         },
         "variables" => Value::Arr(variables),
         "operators" => Value::Arr(operators),
         "functions" => Value::Arr(functions),
+        "logic" => crate::obj! {
+            "operators" => Value::Arr(logic_operators),
+            "functions" => Value::Arr(logic_functions),
+            "semantics" => crate::obj! {
+                "truthiness" => "非 0 且非 NaN 为真；0 与 NaN 为假",
+                "result" => "比较/AND/OR/NOT 输出 1.0 或 0.0；IF(cond, a, b) 输出所选分支的数值",
+                "nan" => "NaN 视为假；比较遵循 IEEE-754（NaN 与任何值比较都为假）",
+                "precedence" => "OR < AND < NOT < 比较 < + - < * / % < 一元 +/- < ^",
+                "chain" => "不支持链式比较（a < b < c）；请写成 a < b AND b < c",
+            },
+            "examples" => Value::Arr(vec![
+                Value::from("VehicleSpeed > 60"),
+                Value::from("VehicleSpeed > 60 AND CoolantTemp < 100"),
+                Value::from("NOT (GearStatus == 0)"),
+                Value::from("IF(VehicleSpeed > 60, VehicleSpeed, 0)"),
+                Value::from("IF(t > 5, 1, 0)"),
+            ]),
+        },
         "evaluation" => crate::obj! {
             "grid" => "引用信号时取这些信号时间戳的并集（排序、精确去重）；不引用信号时取样本数最多的 group 的时间轴",
             "interpolation" => "其他信号线性插值到栅格；区间外不外推，返回 null；任一端为 NaN 时结果为 NaN",

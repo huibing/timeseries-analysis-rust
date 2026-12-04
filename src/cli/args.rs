@@ -60,6 +60,8 @@ pub struct OptionSpec {
     pub values: &'static [&'static str],
     pub default: Option<DefaultValue>,
     pub description: &'static str,
+    /// 为 true 时不进入 `schema` 输出：用于保持兼容命令的 schema 逐字节不变。
+    pub schema_hidden: bool,
 }
 
 impl OptionSpec {
@@ -71,6 +73,7 @@ impl OptionSpec {
             values: &[],
             default: None,
             description,
+            schema_hidden: false,
         }
     }
 
@@ -86,6 +89,12 @@ impl OptionSpec {
 
     pub const fn default(mut self, default: DefaultValue) -> Self {
         self.default = Some(default);
+        self
+    }
+
+    /// 标记为扩展选项：仍在解析和 `--help` 中可见，但不写入 `schema`。
+    pub const fn schema_hidden(mut self) -> Self {
+        self.schema_hidden = true;
         self
     }
 }
@@ -466,6 +475,19 @@ fn insert_option_value(
         .with_details(crate::obj! {
             "kind" => "duplicateSignal",
             "option" => "--signal",
+        }));
+    }
+    if name == "logic" && result.contains_key("logic") {
+        return Err(TsaError::new(
+            ErrorCode::Usage,
+            "option \"--logic\" was given more than once",
+        )
+        .with_hint(
+            "use one logic expression that combines conditions with AND/OR, e.g. -l \"A > 0 AND B < 1\"",
+        )
+        .with_details(crate::obj! {
+            "kind" => "duplicateLogic",
+            "option" => "--logic",
         }));
     }
     result.insert(name.to_string(), value);

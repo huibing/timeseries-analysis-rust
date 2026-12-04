@@ -134,6 +134,30 @@ pub fn command_help(command: &crate::cli::args::CommandSpec) -> String {
         lines.push("                      -s \"sin(2*pi*t)\"".to_string());
         lines.push("  完整语法与函数表    tsa expr".to_string());
     }
+    if command.options.iter().any(|option| option.name == "logic") {
+        lines.push(String::new());
+        lines.push("LOGIC EXPRESSIONS".to_string());
+        lines.push(
+            "  -l <expression>     逻辑表达式：== != < <= > >=、AND/OR/NOT、IF(cond,a,b)"
+                .to_string(),
+        );
+        lines.push(
+            "  结果                比较/AND/OR/NOT 输出 1 或 0；IF 返回所选分支的数值".to_string(),
+        );
+        lines.push(
+            "  数学运算            与 -s 表达式相同：+ - * / % ^、t/dt、全部数学函数".to_string(),
+        );
+        lines.push(
+            "  示例                -l \"VehicleSpeed > 60 AND CoolantTemp < 100\"".to_string(),
+        );
+        lines.push(
+            "                      -l \"IF(VehicleSpeed > 60, VehicleSpeed, 0)\"".to_string(),
+        );
+        lines.push(
+            "  与 --signal 的关系  二选一，不能同时给出；AND/OR/NOT/IF 是逻辑保留字".to_string(),
+        );
+        lines.push("  完整语法与函数表    tsa expr".to_string());
+    }
     if !command.examples.is_empty() {
         lines.push(String::new());
         lines.push("EXAMPLES".to_string());

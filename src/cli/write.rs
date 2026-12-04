@@ -10,10 +10,12 @@ use mf4_parse::writer::simple_writer::SimpleWriter;
 use crate::cli::args::{
     ArgSpec, CommandResult, CommandSpec, DefaultValue, OptionSpec, OptionType, RunContext,
 };
-use crate::cli::commands::{add_absolute_range, meta_of, with_file};
+use crate::cli::commands::{add_absolute_range, meta_of, signal_query, with_file, SignalQuery};
 use crate::cli::output::file_info;
 use crate::cli::resolve::parse_time_option;
-use crate::cli::signal_expr::{classify_signal, evaluate_signal, SignalRequest};
+use crate::cli::signal_expr::{
+    classify_signal, evaluate_signal, evaluate_signal_kind, parse_logic_expression, SignalRequest,
+};
 use crate::core::errors::{usage, usage_with_hint, ErrorCode, TsaError};
 use crate::formats::types::{ChannelInfo, ChannelRole, ReadChannelOptions, SeriesFile};
 use crate::json::{Map, Value};
@@ -23,7 +25,7 @@ pub fn write_command() -> CommandSpec {
     CommandSpec {
         name: "write",
         summary: "把信号写成 MDF4 文件（Rust 扩展命令）",
-        usage: "write <file> <output.mf4> [--signal <name>] [--start s] [--end s] [--max-points N] [--compression N] [--group <name>] [--comment <text>]",
+        usage: "write <file> <output.mf4> [--signal <name>] [--logic <expr>] [--start s] [--end s] [--max-points N] [--compression N] [--group <name>] [--comment <text>]",
         args: vec![
             ArgSpec::required("file", "输入文件（.mf4 / .csv）"),
             ArgSpec::required("output", "输出 .mf4 路径"),
@@ -35,6 +37,12 @@ pub fn write_command() -> CommandSpec {
                 "只写这个信号（默认写样本数最多的 group 内全部数值信号）",
             )
             .alias("s"),
+            OptionSpec::new(
+                "logic",
+                OptionType::Str,
+                "写逻辑表达式的结果（IF/NOT/AND/OR/比较），与 --signal 二选一",
+            )
+            .alias("l"),
             OptionSpec::new("start", OptionType::Str, "起始时间（秒或 ISO-8601）"),
             OptionSpec::new("end", OptionType::Str, "结束时间（秒或 ISO-8601）"),
             OptionSpec::new(
@@ -97,10 +105,7 @@ fn write_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
     }
     let group_name = ctx.str("group").unwrap_or("data").to_string();
     let comment = ctx.str("comment").unwrap_or("").to_string();
-    let signal = ctx
-        .str("signal")
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_string());
+    let query = signal_query(ctx)?;
 
     with_file(ctx, |file| {
         let start = parse_time_option(ctx.str("start"), file, "--start")?;
@@ -109,8 +114,8 @@ fn write_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
         let mut targets: Vec<WriteTarget> = Vec::new();
         let mut expression_metadata: Option<Map> = None;
 
-        match &signal {
-            Some(query) => match classify_signal(file, query)? {
+        match query {
+            Some(SignalQuery::Signal(text)) => match classify_signal(file, &text)? {
                 SignalRequest::Channel(channel) => {
                     if !channel.numeric {
                         return Err(TsaError::new(
@@ -150,6 +155,19 @@ fn write_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
                     });
                 }
             },
+            Some(SignalQuery::Logic(text)) => {
+                let (ast, text) = parse_logic_expression(&text)?;
+                let computed = evaluate_signal_kind(file, &ast, &text, start, end, true)?;
+                expression_metadata = Some(computed.metadata());
+                let name = expression_channel_name(&computed.expression);
+                targets.push(WriteTarget {
+                    name,
+                    path: computed.expression.clone(),
+                    unit: computed.data.unit.clone(),
+                    time: computed.data.t,
+                    values: computed.data.y,
+                });
+            }
             None => {
                 let primary = primary_group(file);
                 let channels: Vec<ChannelInfo> = file

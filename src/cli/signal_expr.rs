@@ -8,6 +8,9 @@
 //!
 //! 表达式引用的多个通道会对齐到同一时间栅格：默认取它们时间戳的并集，缺失位置线性插值；
 //! 不引用任何通道时（如 `sin(2*pi*t)`）取样本数最多的 group 的时间轴。
+//!
+//! `--logic` 是独立的逻辑表达式入口（IF / NOT / AND / OR / 比较），与 `--signal`
+//! 二选一；它复用同一套数学函数、时间栅格和单位推断，只是换用逻辑方言解析。
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -21,6 +24,9 @@ use crate::json::{Map, Value};
 /// 表达式语法摘要，放进错误 details，方便 agent 直接看到可接受的形式。
 pub const EXPRESSION_SYNTAX: &str = "expr := term (('+'|'-') term)*; term := factor (('*'|'/'|'%') factor)*; factor := ('+'|'-') factor | power; power := primary ('^' factor)?; primary := number | t | time | dt | pi | e | tau | signal | sig(\"...\") | function(args) | '(' expr ')'";
 
+/// 逻辑表达式语法摘要。
+pub const LOGIC_SYNTAX: &str = "logic := or_expr; or_expr := and_expr (('OR'|'||') and_expr)*; and_expr := not_expr (('AND'|'&&') not_expr)*; not_expr := ('NOT'|'!') not_expr | comparison; comparison := additive (('=='|'!='|'<'|'<='|'>'|'>=') additive)?; additive := multiplicative (('+'|'-') multiplicative)*; multiplicative := unary (('*'|'/'|'%') unary)*; unary := ('+'|'-') unary | power; power := primary ('^' unary)?; primary := number | t | time | dt | pi | e | tau | signal | sig(\"...\") | if(cond,a,b) | and(a,b,...) | or(a,b,...) | not(x) | function(args) | '(' logic ')'";
+
 const EXPRESSION_EXAMPLES: &[&str] = &[
     "VehicleSpeed * 3.6",
     "VehicleSpeed - CoolantTemp",
@@ -28,6 +34,14 @@ const EXPRESSION_EXAMPLES: &[&str] = &[
     "integral(Torque)",
     "sin(2*pi*t)",
     "sig(\"Engine Speed\") * 2",
+];
+
+const LOGIC_EXAMPLES: &[&str] = &[
+    "VehicleSpeed > 60",
+    "VehicleSpeed > 60 AND CoolantTemp < 100",
+    "NOT (GearStatus == 0)",
+    "IF(VehicleSpeed > 60, VehicleSpeed, 0)",
+    "IF(t > 5, 1, 0)",
 ];
 
 /// 通道解析结果：原始通道或计算信号。
@@ -47,6 +61,8 @@ impl SignalRequest {
 #[derive(Clone, Debug)]
 pub struct ComputedSignal {
     pub expression: String,
+    /// 是否来自 `--logic`（逻辑方言）。
+    pub logic: bool,
     pub data: SeriesData,
     pub sources: Vec<SourceInfo>,
     pub grid: GridInfo,
@@ -107,7 +123,7 @@ impl ComputedSignal {
     pub fn signal_value(&self) -> Value {
         let start = self.data.t.first().copied().unwrap_or(0.0);
         let end = self.data.t.last().copied().unwrap_or(0.0);
-        crate::obj! {
+        let mut value = crate::obj! {
             "name" => self.expression.as_str(),
             "path" => self.expression.as_str(),
             "unit" => &self.data.unit,
@@ -123,12 +139,21 @@ impl ComputedSignal {
             "expression" => self.expression.as_str(),
             "sources" => self.sources_value(),
             "grid" => self.grid.to_value(),
+        };
+        if self.logic {
+            if let Value::Obj(map) = &mut value {
+                map.insert("logic".to_string(), Value::Bool(true));
+            }
         }
+        value
     }
 
     /// read / stats / detect / write 顶层的表达式元信息。
     pub fn metadata(&self) -> Map {
         let mut map = Map::new();
+        if self.logic {
+            map.insert("logic".to_string(), Value::Bool(true));
+        }
         map.insert(
             "expression".to_string(),
             Value::from(self.expression.as_str()),
@@ -231,6 +256,20 @@ impl ResolvedSignal {
     }
 }
 
+/// 解析 `--logic` 文本。逻辑表达式没有「原始通道优先」规则：它总是按逻辑方言解析，
+/// 因此通道名里出现 AND/OR/NOT/IF 等保留字时必须用 `sig("...")`。
+pub fn parse_logic_expression(query: &str) -> Result<(Expr, String), TsaError> {
+    let text = query.trim();
+    if text.is_empty() {
+        return Err(
+            TsaError::new(ErrorCode::Usage, "option \"--logic\" is empty")
+                .with_hint("pass a logic expression, e.g. --logic \"VehicleSpeed > 60\""),
+        );
+    }
+    let ast = expr::parse_logic(text).map_err(|error| logic_to_tsa(error, text))?;
+    Ok((ast, text.to_string()))
+}
+
 /// 解析表达式引用的通道、读取数据、构建时间栅格并求值。
 pub fn evaluate_signal(
     file: &dyn SeriesFile,
@@ -239,6 +278,18 @@ pub fn evaluate_signal(
     start: Option<f64>,
     end: Option<f64>,
 ) -> Result<ComputedSignal, TsaError> {
+    evaluate_signal_kind(file, ast, text, start, end, false)
+}
+
+/// 与 [`evaluate_signal`] 相同，但可指定是否来自 `--logic`（影响错误提示与输出标记）。
+pub fn evaluate_signal_kind(
+    file: &dyn SeriesFile,
+    ast: &Expr,
+    text: &str,
+    start: Option<f64>,
+    end: Option<f64>,
+    logic: bool,
+) -> Result<ComputedSignal, TsaError> {
     let references = ast.collect_signals();
     let mut unique: Vec<ResolvedRef> = Vec::new();
     for reference in &references {
@@ -246,7 +297,7 @@ pub fn evaluate_signal(
             continue;
         }
         let channel = resolve_channel(file, &reference.query)
-            .map_err(|error| binding_error(error, text, reference))?;
+            .map_err(|error| binding_error(error, text, reference, logic))?;
         if !channel.numeric {
             return Err(non_numeric_error(text, reference, &channel));
         }
@@ -258,7 +309,7 @@ pub fn evaluate_signal(
     }
 
     if unique.is_empty() {
-        return evaluate_time_only(file, ast, text, start, end);
+        return evaluate_time_only(file, ast, text, start, end, logic);
     }
 
     let mut series_by_query: HashMap<String, SeriesData> = HashMap::new();
@@ -353,7 +404,7 @@ pub fn evaluate_signal(
             signals: &signals,
         },
     )
-    .map_err(|error| expr_to_tsa(error, text))?;
+    .map_err(|error| to_tsa(error, text, logic))?;
     let unit = expr::infer_unit(ast, &units);
     let mode = if unique.len() == 1 { "signal" } else { "union" };
     let grid_info = GridInfo {
@@ -371,6 +422,7 @@ pub fn evaluate_signal(
     };
     Ok(ComputedSignal {
         expression: text.to_string(),
+        logic,
         data,
         sources,
         grid: grid_info,
@@ -390,6 +442,7 @@ fn evaluate_time_only(
     text: &str,
     start: Option<f64>,
     end: Option<f64>,
+    logic: bool,
 ) -> Result<ComputedSignal, TsaError> {
     let grid = primary_time_grid(file, start, end, text)?;
     if grid.len() > MAX_GRID_SAMPLES {
@@ -409,7 +462,7 @@ fn evaluate_time_only(
             signals: &signals,
         },
     )
-    .map_err(|error| expr_to_tsa(error, text))?;
+    .map_err(|error| to_tsa(error, text, logic))?;
     let unit = expr::infer_unit(ast, &HashMap::new());
     let grid_info = GridInfo {
         mode: "primary",
@@ -426,6 +479,7 @@ fn evaluate_time_only(
     };
     Ok(ComputedSignal {
         expression: text.to_string(),
+        logic,
         data,
         sources: Vec::new(),
         grid: grid_info,
@@ -647,7 +701,7 @@ fn add_expression_hint(mut error: TsaError, text: &str) -> TsaError {
     error
 }
 
-fn binding_error(error: TsaError, text: &str, reference: &SignalRef) -> TsaError {
+fn binding_error(error: TsaError, text: &str, reference: &SignalRef, logic: bool) -> TsaError {
     match error.code {
         ErrorCode::SignalNotFound => {
             let candidates = candidates_from_details(&error);
@@ -683,9 +737,15 @@ fn binding_error(error: TsaError, text: &str, reference: &SignalRef) -> TsaError
                     reference.query, reference.query
                 ));
             }
-            hint.push_str(
-                "; use sig(\"...\") for names with spaces or operators; reserved names: t, time, dt, pi, e, tau",
-            );
+            if logic {
+                hint.push_str(
+                    "; use sig(\"...\") for names with spaces or operators; reserved logic names: t, time, dt, pi, e, tau, AND, OR, NOT, IF",
+                );
+            } else {
+                hint.push_str(
+                    "; use sig(\"...\") for names with spaces or operators; reserved names: t, time, dt, pi, e, tau",
+                );
+            }
             let (line, column) = expr::position_of(text, reference.span.start);
             TsaError::new(
                 ErrorCode::SignalNotFound,
@@ -729,9 +789,11 @@ fn binding_error(error: TsaError, text: &str, reference: &SignalRef) -> TsaError
                     candidates.len()
                 ),
             )
-            .with_hint(
-                "use sig(\"full.path\") to disambiguate; inside an expression t/time refer to the time variable, use -s \"=t\" to force it",
-            )
+            .with_hint(if logic {
+                "use sig(\"full.path\") to disambiguate; t/time refer to the time variable, use sig(\"t\") for a channel named t"
+            } else {
+                "use sig(\"full.path\") to disambiguate; inside an expression t/time refer to the time variable, use -s \"=t\" to force it"
+            })
             .with_details(Value::Obj(details))
         }
         _ => error,
@@ -868,6 +930,22 @@ fn base_details(kind: ExprErrorKind, expression: &str, span: Span) -> Map {
 }
 
 fn expr_to_tsa(error: ExprError, expression: &str) -> TsaError {
+    expr_to_tsa_with(error, expression, false)
+}
+
+fn logic_to_tsa(error: ExprError, expression: &str) -> TsaError {
+    expr_to_tsa_with(error, expression, true)
+}
+
+fn to_tsa(error: ExprError, expression: &str, logic: bool) -> TsaError {
+    if logic {
+        logic_to_tsa(error, expression)
+    } else {
+        expr_to_tsa(error, expression)
+    }
+}
+
+fn expr_to_tsa_with(error: ExprError, expression: &str, logic: bool) -> TsaError {
     let code = match error.kind {
         ExprErrorKind::UnknownName => ErrorCode::SignalNotFound,
         ExprErrorKind::AmbiguousName => ErrorCode::SignalAmbiguous,
@@ -893,7 +971,11 @@ fn expr_to_tsa(error: ExprError, expression: &str) -> TsaError {
     };
     let hint = error.hint.clone().unwrap_or_else(|| match error.kind {
         ExprErrorKind::Syntax | ExprErrorKind::UnterminatedString => {
-            "check the operator/operand order; see details.expected and details.caret".to_string()
+            if logic {
+                "check the operator/operand order; logic operators are AND/OR/NOT, comparison is == (not =); see details.expected and details.caret".to_string()
+            } else {
+                "check the operator/operand order; see details.expected and details.caret".to_string()
+            }
         }
         ExprErrorKind::UnknownFunction => {
             "run `tsa expr` for the function list; function names are case-insensitive".to_string()
@@ -908,7 +990,12 @@ fn expr_to_tsa(error: ExprError, expression: &str) -> TsaError {
         Value::Obj(map) => map,
         _ => Map::new(),
     };
-    details.insert("syntax".to_string(), Value::from(EXPRESSION_SYNTAX));
+    if logic {
+        details.insert("syntax".to_string(), Value::from(LOGIC_SYNTAX));
+        details.insert("dialect".to_string(), Value::from("logic"));
+    } else {
+        details.insert("syntax".to_string(), Value::from(EXPRESSION_SYNTAX));
+    }
     if matches!(
         error.kind,
         ExprErrorKind::Empty
@@ -917,14 +1004,14 @@ fn expr_to_tsa(error: ExprError, expression: &str) -> TsaError {
             | ExprErrorKind::UnknownFunction
             | ExprErrorKind::BadArity
     ) {
+        let examples = if logic {
+            LOGIC_EXAMPLES
+        } else {
+            EXPRESSION_EXAMPLES
+        };
         details.insert(
             "examples".to_string(),
-            Value::Arr(
-                EXPRESSION_EXAMPLES
-                    .iter()
-                    .map(|item| Value::from(*item))
-                    .collect(),
-            ),
+            Value::Arr(examples.iter().map(|item| Value::from(*item)).collect()),
         );
     }
     TsaError::new(code, message)

@@ -28,6 +28,7 @@ crates.io 上的 `mdf3_parse` 0.1.1。
 | R15 | **扩展**：`--signal` 表达式（多信号、时间变量、数学函数、离散微积分、结构化错误） | ✅ 新增 | `src/core/expr.rs`、`src/cli/signal_expr.rs` |
 | R16 | **扩展**：`expr` 机器可读语法/函数参考 | ✅ 新增 | `src/cli/expr_cmd.rs` |
 | R17 | **MDF3（3.00–3.30）只读**：多 data/channel group、记录 ID、位域、CC 转换、文本通道 | ✅ 新增 | `src/formats/mdf3/` |
+| R18 | **扩展**：`--logic` 逻辑表达式（IF/NOT/AND/OR/比较，支持全部数学运算） | ✅ 新增 | `src/core/expr.rs`、`src/cli/signal_expr.rs` |
 
 ## 3. 兼容性矩阵（逐字节对比）
 
@@ -54,6 +55,7 @@ stdout、stderr 与退出码。
 | 检测 | 默认检测器、指定检测器、灵敏度、窗口/阈值、最短持续时间、`--max-events` 截断、oscillation |
 | 错误细节 | 候选列表顺序、歧义列表 |
 | 信号表达式 | 单/多信号、时间变量、四则/幂、离散微积分、`sig()` 引号、`=` 强制、原始优先、重复 `-s`、语法/函数/名字/非数值/非单调/空窗口错误 |
+| 逻辑表达式 | `--logic` 的 IF/NOT/AND/OR/比较、数学函数、时间栅格、与 `--signal` 互斥、重复 `-l`、输出 `logic` 标记、错误 `dialect` |
 | stderr 提示 | `--format table` 下的 `hint:` 行、`--quiet` 抑制、json 不写 stderr |
 | 适配器选择 | 魔数优先于扩展名（`.csv` 里装 MDF4 / MDF3）、`formats` 列表、能力位 |
 | `--out` 文件内容 | 4 组（read csv / signals table / inspect ndjson / detect table）逐字节比较 |
@@ -66,6 +68,7 @@ stdout、stderr 与退出码。
 | 新增 `write` 命令 | 需求要求支持 MF4 写 | `--help` 多一个 `EXTENSIONS` 段、`schema` 多一个 `extensions` 数组；`commands` 数组不变 |
 | 新增 `expr` 命令 | 给 agent 提供机器可读的表达式语法/函数表 | 仅 `EXTENSIONS` / `schema.data.extensions`；`commands` 数组不变 |
 | `--signal` 支持表达式 | 需求要求多信号运算与离散微积分 | 原始信号优先：能按原规则解析的 `-s` 走旧路径，输出逐字节不变；仅未命中且含表达式语法时进入表达式模式，输出额外带 `expression`/`sources`/`grid` |
+| 新增 `--logic` | 需求要求 IF/NOT/AND/OR 等逻辑表达式，并与 `--signal` 区分 | 仅 `describe/read/stats/detect/write` 多一个选项与 `LOGIC EXPRESSIONS` 帮助段；`--logic` 输出额外带 `logic: true`；`--signal` 行为不变；兼容命令的 `schema.commands` 逐字节不变（`--logic` 是 schema-hidden 扩展选项） |
 | 重复 `-s` 报 `E_USAGE` | 旧版静默采用最后一个，容易掩盖 agent 的意图错误 | 仅重复给出 `--signal` 时；`details.kind="duplicateSignal"`，hint 指引改写成一个表达式或分多次调用 |
 | 带 `signal` 的命令帮助多 `SIGNAL EXPRESSIONS` 段 | 让 agent 在 `--help` 里直接看到表达式入口 | 仅 `describe/read/stats/detect/write` 的 `--help`；`tsa --help` 与 `schema` 的 `usage`/`examples` 不变 |
 | 新增 `--max-points` 的 `write` 语义（等间隔） | 多通道必须对齐 | 仅 `write` |
@@ -89,7 +92,7 @@ stdout、stderr 与退出码。
 ## 6. 验收方式
 
 ```powershell
-cargo test                                   # 68 单元 + 75 集成
+cargo test                                   # 76 单元 + 83 集成
 cargo clippy --all-targets -- -D warnings    # 零警告
 pwsh -NoProfile -File tests\parity.ps1       # 191/191 与 JS 版逐字节一致（1 个已知差异跳过）
 pwsh -NoProfile -File tests\parity-mdf3.ps1  # MDF3：28/28 一致（2 个已知差异跳过）

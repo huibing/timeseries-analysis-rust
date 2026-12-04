@@ -21,7 +21,8 @@
 3. `--no-xxx` 只在 `xxx` 是布尔选项时表示取反；否则按未知选项处理。
 4. 未知选项报 `E_USAGE`，`hint` 里给出最接近的选项名。
 5. 枚举选项的非法值报 `E_USAGE`，`hint` 里列出合法值。
-6. `--signal` 只能出现一次；重复给出报 `E_USAGE`，`details.kind = "duplicateSignal"`。
+6. `--signal` / `--logic` 各自只能出现一次；重复给出报 `E_USAGE`，`details.kind` 分别为
+   `"duplicateSignal"` / `"duplicateLogic"`。两者互斥，同时给出报 `E_USAGE`。
 
 ## 全局选项
 
@@ -133,10 +134,42 @@ tsa stats <file> -s "=t"                  # 强制表达式
   `nonMonotonic`、`tooComplex`、`tooManySamples`、`duplicateSignal`；语法/名字错误带
   `offset`、`line`、`column`、`caret`、`token`、`expected` / `suggestions`。
 
+## 逻辑表达式（Rust 扩展）
+
+`describe` / `read` / `stats` / `detect` / `write` 额外接受 `--logic <expr>`（短别名 `-l`），
+与 `--signal` 二选一；同时给出报 `E_USAGE`。逻辑表达式复用 `--signal` 的全部数学运算、
+时间变量、函数、时间栅格对齐、插值和单位推断，只把解析方言换成逻辑方言：
+
+```
+tsa stats <file> -l "VehicleSpeed > 60"
+tsa stats <file> -l "VehicleSpeed > 60 AND CoolantTemp < 100"
+tsa read  <file> -l "NOT (GearStatus == 0)" --max-points 200
+tsa read  <file> -l "IF(VehicleSpeed > 60, VehicleSpeed, 0)"
+tsa stats <file> -l "IF(t > 5, 1, 0)"
+```
+
+- 比较：`== != < <= > >=`；不支持链式比较（`a < b < c` 报 `E_USAGE`，提示改写为
+  `a < b AND b < c`）。
+- 逻辑：`AND` / `&&`、`OR` / `||`、`NOT` / `!`；也接受函数形式 `and(a,b,...)`、
+  `or(a,b,...)`、`not(x)`。
+- 条件取值：`IF(cond, then, else)`；条件为真取 `then`，否则取 `else`。
+- 优先级：`OR` < `AND` < `NOT` < 比较 < `+ -` < `* / %` < 一元 `+/-` < `^`；
+  `NOT a > 0` = `NOT (a > 0)`。
+- 真值：非 0 且非 NaN 为真；0 与 NaN 为假。比较/AND/OR/NOT 输出 `1`/`0`；
+  `IF` 输出所选分支的数值。NaN 比较遵循 IEEE-754。
+- `AND` / `OR` / `NOT` / `IF` 是逻辑保留字；通道同名时用 `sig("AND")`。
+- 逻辑表达式没有原始通道优先规则，`--logic` 总是按逻辑方言解析。
+- 输出与表达式输出一样追加 `expression`、`sources[]`、`grid`，并额外带 `"logic": true`；
+  `write` 的通道名取逻辑表达式文本（超长截断到 200 字节）。
+- 错误 `details.kind` 与表达式相同，并额外带 `details.dialect = "logic"` 和
+  `details.syntax`（逻辑语法摘要）；`tsa expr` 的 `logicGrammar` / `logic` 字段是机器可读版本。
+- `--logic` 是扩展选项：兼容命令的 `schema.commands` 保持逐字节不变，因此它不出现在
+  `schema` 里；请用对应命令的 `--help` 或 `tsa expr` 查看完整说明。
+
 ## `describe`
 
 ```
-tsa describe <file> --signal <name> [--start s] [--end s] [--max-points 0]
+tsa describe <file> --signal <name> [--logic <expr>] [--start s] [--end s] [--max-points 0]
 ```
 
 ```json
@@ -155,7 +188,7 @@ tsa describe <file> --signal <name> [--start s] [--end s] [--max-points 0]
 ## `read`
 
 ```
-tsa read <file> --signal <name> [--start s] [--end s] [--max-points 2000] [--method minmax|lttb|stride|none]
+tsa read <file> --signal <name> [--logic <expr>] [--start s] [--end s] [--max-points 2000] [--method minmax|lttb|stride|none]
 ```
 
 ```json
@@ -172,7 +205,7 @@ tsa read <file> --signal <name> [--start s] [--end s] [--max-points 2000] [--met
 ## `stats`
 
 ```
-tsa stats <file> --signal <name> [--start s] [--end s]
+tsa stats <file> --signal <name> [--logic <expr>] [--start s] [--end s]
 ```
 
 ```json
@@ -187,7 +220,7 @@ tsa stats <file> --signal <name> [--start s] [--end s]
 ## `detect`
 
 ```
-tsa detect <file> --signal <name> [--detectors step,spike,gap,flatline[,oscillation]]
+tsa detect <file> --signal <name> [--logic <expr>] [--detectors step,spike,gap,flatline[,oscillation]]
              [--sensitivity low|medium|high] [--threshold k] [--window N]
              [--min-duration s] [--gap-factor 5] [--max-events 200] [--start s] [--end s]
 ```
@@ -246,7 +279,7 @@ tsa schema
 ## `write`（Rust 扩展）
 
 ```
-tsa write <file> <output.mf4> [--signal <name|expression>] [--start s] [--end s]
+tsa write <file> <output.mf4> [--signal <name|expression>] [--logic <expr>] [--start s] [--end s]
           [--max-points 0] [--compression 0..9] [--group data] [--comment <text>]
 ```
 
@@ -263,6 +296,7 @@ tsa write <file> <output.mf4> [--signal <name|expression>] [--start s] [--end s]
 - `--max-points N` 用等间隔取样（保留首尾）并令 `method="stride"`。
 - `--signal` 是表达式时，通道名取表达式文本（超长截断到 200 字节），单位按表达式推断；
   输出对象在 `method` 后追加 `expression`、`sources[]`、`grid`。
+- `--logic` 是逻辑表达式时行为相同，并额外输出 `"logic": true`；通道名取逻辑表达式文本。
 - 生成的 MDF4 版本号 4.10，可被本工具与 TS 版直接读回。
 
 ## `expr`（Rust 扩展）
@@ -275,11 +309,15 @@ tsa expr
 
 ```json
 {"grammar":"expr := ...",
- "mode":{"rawFirst":"...","forceExpression":"...","fallback":"...","multipleSignals":"..."},
- "channelReference":{"bare":"...","quoted":"...","resolution":"...","reserved":["t","time","dt","pi","e","tau"]},
+ "logicGrammar":"logic := ...",
+ "mode":{"rawFirst":"...","forceExpression":"...","fallback":"...","multipleSignals":"...","logic":"..."},
+ "channelReference":{"bare":"...","quoted":"...","resolution":"...","reserved":["t","time","dt","pi","e","tau"],
+   "reservedLogic":["AND","OR","NOT","IF"]},
  "variables":[{"name":"t","aliases":["time"],"description":"..."}],
  "operators":[{"token":"+","precedence":1,"associativity":"left","description":"..."}],
  "functions":[{"name":"sin","signature":"sin(x)","arity":"1","kind":"unary","description":"..."}],
+ "logic":{"operators":[...],"functions":[{"name":"if","signature":"if(cond, then, else)","arity":"3","kind":"logic","description":"..."}],
+   "semantics":{"truthiness":"...","result":"...","nan":"...","precedence":"...","chain":"..."},"examples":[...]},
  "evaluation":{...},"calculus":{...},
  "limits":{"expressionBytes":4096,"nodes":512,"depth":64,"gridSamples":2000000,"diffDerivOrder":64},
  "errors":[{"kind":"syntax","code":"E_USAGE","action":"..."}],

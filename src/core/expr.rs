@@ -29,6 +29,13 @@ pub const MAX_GRID_SAMPLES: usize = 2_000_000;
 /// `diff` / `deriv` 的阶数上限。
 pub const MAX_ORDER: usize = 64;
 
+/// 表达式方言：`--signal` 只用算术；`--logic` 额外启用比较与 AND/OR/NOT/IF。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    Arithmetic,
+    Logic,
+}
+
 /// 表达式中的字节区间（左闭右开）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -53,6 +60,7 @@ impl Span {
 pub enum UnaryOp {
     Plus,
     Minus,
+    Not,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +71,14 @@ pub enum BinaryOp {
     Div,
     Rem,
     Pow,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
 }
 
 /// 解析后的表达式节点。
@@ -333,6 +349,15 @@ enum TokenKind {
     LParen,
     RParen,
     Comma,
+    EqEq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Not,
     End,
 }
 
@@ -345,11 +370,16 @@ struct Token {
 struct Lexer<'a> {
     input: &'a str,
     pos: usize,
+    dialect: Dialect,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
+    fn new(input: &'a str, dialect: Dialect) -> Self {
+        Self {
+            input,
+            pos: 0,
+            dialect,
+        }
     }
 
     fn peek(&self) -> Option<char> {
@@ -425,6 +455,61 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
+            if self.dialect == Dialect::Logic {
+                let logic = match character {
+                    '=' if self.peek_second() == Some('=') => {
+                        self.bump();
+                        self.bump();
+                        Some(TokenKind::EqEq)
+                    }
+                    '!' => {
+                        self.bump();
+                        if self.peek() == Some('=') {
+                            self.bump();
+                            Some(TokenKind::NotEq)
+                        } else {
+                            Some(TokenKind::Not)
+                        }
+                    }
+                    '<' => {
+                        self.bump();
+                        if self.peek() == Some('=') {
+                            self.bump();
+                            Some(TokenKind::Le)
+                        } else {
+                            Some(TokenKind::Lt)
+                        }
+                    }
+                    '>' => {
+                        self.bump();
+                        if self.peek() == Some('=') {
+                            self.bump();
+                            Some(TokenKind::Ge)
+                        } else {
+                            Some(TokenKind::Gt)
+                        }
+                    }
+                    '&' if self.peek_second() == Some('&') => {
+                        self.bump();
+                        self.bump();
+                        Some(TokenKind::And)
+                    }
+                    '|' if self.peek_second() == Some('|') => {
+                        self.bump();
+                        self.bump();
+                        Some(TokenKind::Or)
+                    }
+                    _ => None,
+                };
+                if let Some(kind) = logic {
+                    tokens.push(Token {
+                        kind,
+                        span: Span::new(start, self.pos),
+                    });
+                    continue;
+                }
+            }
+
             let kind = match character {
                 '+' => Some(TokenKind::Plus),
                 '-' => Some(TokenKind::Minus),
@@ -459,13 +544,7 @@ impl<'a> Lexer<'a> {
                 }
                 None => {
                     self.bump();
-                    return Err(ExprError::new(
-                        ExprErrorKind::Syntax,
-                        format!("unexpected character \"{character}\""),
-                        Span::new(start, self.pos),
-                    )
-                    .with_token(character.to_string())
-                    .with_expected(&[
+                    let mut expected = vec![
                         "number",
                         "signal name",
                         "function call",
@@ -477,10 +556,32 @@ impl<'a> Lexer<'a> {
                         "/",
                         "%",
                         "^",
-                    ])
-                    .with_hint(
-                        "remove the character, or wrap the channel name in sig(\"...\") if it contains punctuation",
-                    ));
+                    ];
+                    if self.dialect == Dialect::Logic {
+                        expected.extend_from_slice(&[
+                            "==", "!=", "<", "<=", ">", ">=", "&&", "||", "!",
+                        ]);
+                    }
+                    let hint = match character {
+                        '=' if self.dialect == Dialect::Logic => {
+                            "use \"==\" for equality; single \"=\" is not an operator"
+                        }
+                        '&' if self.dialect == Dialect::Logic => {
+                            "use \"&&\" for logical AND"
+                        }
+                        '|' if self.dialect == Dialect::Logic => {
+                            "use \"||\" for logical OR"
+                        }
+                        _ => "remove the character, or wrap the channel name in sig(\"...\") if it contains punctuation",
+                    };
+                    return Err(ExprError::new(
+                        ExprErrorKind::Syntax,
+                        format!("unexpected character \"{character}\""),
+                        Span::new(start, self.pos),
+                    )
+                    .with_token(character.to_string())
+                    .with_expected(&expected)
+                    .with_hint(hint));
                 }
             }
         }
@@ -645,15 +746,28 @@ fn is_identifier_start(character: char) -> bool {
 
 // ---------------------------------------------------------------- 语法
 
-/// 解析表达式文本。
+/// 解析算术表达式文本（`--signal` 使用）。
 pub fn parse(input: &str) -> Result<Expr, ExprError> {
+    parse_with(input, Dialect::Arithmetic)
+}
+
+/// 解析逻辑表达式文本（`--logic` 使用）：在算术表达式之上增加比较与 AND/OR/NOT/IF。
+pub fn parse_logic(input: &str) -> Result<Expr, ExprError> {
+    parse_with(input, Dialect::Logic)
+}
+
+fn parse_with(input: &str, dialect: Dialect) -> Result<Expr, ExprError> {
     if input.trim().is_empty() {
         return Err(ExprError::new(
             ExprErrorKind::Empty,
             "expression is empty",
             Span::new(0, input.len()),
         )
-        .with_hint("pass a channel name or an expression, e.g. -s \"VehicleSpeed * 3.6\""));
+        .with_hint(if dialect == Dialect::Logic {
+            "pass a logic expression, e.g. --logic \"VehicleSpeed > 60\""
+        } else {
+            "pass a channel name or an expression, e.g. -s \"VehicleSpeed * 3.6\""
+        }));
     }
     if input.len() > MAX_EXPRESSION_BYTES {
         return Err(ExprError::new(
@@ -668,11 +782,12 @@ pub fn parse(input: &str) -> Result<Expr, ExprError> {
         .with_hint("split the expression or compute intermediate results with separate commands"));
     }
 
-    let tokens = Lexer::new(input).tokenize()?;
+    let tokens = Lexer::new(input, dialect).tokenize()?;
     let mut parser = Parser {
         tokens,
         index: 0,
         nodes: 0,
+        dialect,
     };
     let expression = parser.parse_expr(0)?;
     if !matches!(parser.peek().kind, TokenKind::End) {
@@ -685,6 +800,7 @@ struct Parser {
     tokens: Vec<Token>,
     index: usize,
     nodes: usize,
+    dialect: Dialect,
 }
 
 impl Parser {
@@ -698,6 +814,33 @@ impl Parser {
             self.index += 1;
         }
         token
+    }
+
+    /// 当前 token 是否是指定逻辑关键字。
+    ///
+    /// 这里不排除 `and(...)`：在 `parse_and` / `parse_or` 的循环里已经解析完左操作数，
+    /// 此时 `AND (` 必须按二元运算符处理；`and(...)` / `or(...)` 的函数形式只在
+    /// primary 位置出现。`not` 则统一按一元运算符处理，保证 `NOT a > 0` 的低优先级。
+    fn at_logic_word(&self, word: &str) -> bool {
+        if self.dialect != Dialect::Logic {
+            return false;
+        }
+        match &self.peek().kind {
+            TokenKind::Ident(name) => name.eq_ignore_ascii_case(word),
+            _ => false,
+        }
+    }
+
+    fn at_comparison(&self) -> Option<BinaryOp> {
+        match self.peek().kind {
+            TokenKind::EqEq => Some(BinaryOp::Eq),
+            TokenKind::NotEq => Some(BinaryOp::Ne),
+            TokenKind::Lt => Some(BinaryOp::Lt),
+            TokenKind::Le => Some(BinaryOp::Le),
+            TokenKind::Gt => Some(BinaryOp::Gt),
+            TokenKind::Ge => Some(BinaryOp::Ge),
+            _ => None,
+        }
     }
 
     fn make_node(&mut self, kind: ExprKind, span: Span) -> Result<Expr, ExprError> {
@@ -724,7 +867,109 @@ impl Parser {
             )
             .with_hint("reduce nested parentheses or split the expression"));
         }
-        self.parse_additive(depth)
+        if self.dialect == Dialect::Logic {
+            self.parse_or(depth)
+        } else {
+            self.parse_additive(depth)
+        }
+    }
+
+    /// `OR` / `||`，优先级最低。
+    fn parse_or(&mut self, depth: usize) -> Result<Expr, ExprError> {
+        let mut left = self.parse_and(depth)?;
+        loop {
+            if !matches!(self.peek().kind, TokenKind::Or) && !self.at_logic_word("or") {
+                break;
+            }
+            self.advance();
+            let right = self.parse_and(depth + 1)?;
+            let span = left.span.merge(right.span);
+            left = self.make_node(
+                ExprKind::Binary {
+                    op: BinaryOp::Or,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                span,
+            )?;
+        }
+        Ok(left)
+    }
+
+    /// `AND` / `&&`。
+    fn parse_and(&mut self, depth: usize) -> Result<Expr, ExprError> {
+        let mut left = self.parse_not(depth)?;
+        loop {
+            if !matches!(self.peek().kind, TokenKind::And) && !self.at_logic_word("and") {
+                break;
+            }
+            self.advance();
+            let right = self.parse_not(depth + 1)?;
+            let span = left.span.merge(right.span);
+            left = self.make_node(
+                ExprKind::Binary {
+                    op: BinaryOp::And,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                span,
+            )?;
+        }
+        Ok(left)
+    }
+
+    /// `NOT` / `!`：优先级低于比较，因此 `NOT a > 0` 等价于 `NOT (a > 0)`。
+    fn parse_not(&mut self, depth: usize) -> Result<Expr, ExprError> {
+        if depth > MAX_DEPTH {
+            return Err(ExprError::new(
+                ExprErrorKind::TooComplex,
+                format!("expression nesting exceeds the limit of {MAX_DEPTH}"),
+                self.peek().span,
+            )
+            .with_hint("reduce nested parentheses or split the expression"));
+        }
+        if matches!(self.peek().kind, TokenKind::Not) || self.at_logic_word("not") {
+            let start = self.advance().span;
+            let arg = self.parse_not(depth + 1)?;
+            let span = start.merge(arg.span);
+            return self.make_node(
+                ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    arg: Box::new(arg),
+                },
+                span,
+            );
+        }
+        self.parse_comparison(depth)
+    }
+
+    /// 比较只允许一次，避免 `a < b < c` 这种含义不明确的链式写法。
+    fn parse_comparison(&mut self, depth: usize) -> Result<Expr, ExprError> {
+        let left = self.parse_additive(depth)?;
+        let op = match self.at_comparison() {
+            Some(op) => op,
+            None => return Ok(left),
+        };
+        self.advance();
+        let right = self.parse_additive(depth + 1)?;
+        let span = left.span.merge(right.span);
+        let node = self.make_node(
+            ExprKind::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            span,
+        )?;
+        if self.at_comparison().is_some() {
+            return Err(ExprError::new(
+                ExprErrorKind::Syntax,
+                "comparison operators cannot be chained",
+                self.peek().span,
+            )
+            .with_hint("combine comparisons with AND/OR, e.g. \"a < b AND b < c\""));
+        }
+        Ok(node)
     }
 
     fn parse_additive(&mut self, depth: usize) -> Result<Expr, ExprError> {
@@ -842,6 +1087,22 @@ impl Parser {
                 if matches!(self.peek().kind, TokenKind::LParen) {
                     return self.parse_call(name, token.span, depth);
                 }
+                if self.dialect == Dialect::Logic
+                    && (name.eq_ignore_ascii_case("and")
+                        || name.eq_ignore_ascii_case("or")
+                        || name.eq_ignore_ascii_case("not"))
+                {
+                    return Err(ExprError::new(
+                        ExprErrorKind::Syntax,
+                        format!("\"{name}\" is a logic operator and needs an operand"),
+                        token.span,
+                    )
+                    .with_token(name)
+                    .with_expected(&["value"])
+                    .with_hint(
+                        "write e.g. \"A AND B\" or \"NOT A\"; use sig(\"AND\") for a channel with that name",
+                    ));
+                }
                 if name.eq_ignore_ascii_case("t") || name.eq_ignore_ascii_case("time") {
                     return self.make_node(ExprKind::Time, token.span);
                 }
@@ -885,13 +1146,26 @@ impl Parser {
                 // 括号不产生节点，但保留内部表达式；span 扩展到括号便于定位。
                 Ok(Expr { span, ..inner })
             }
-            TokenKind::End => Err(ExprError::new(
-                ExprErrorKind::Syntax,
-                "unexpected end of expression",
-                token.span,
-            )
-            .with_expected(&["number", "signal name", "function call", "(", "t"])
-            .with_hint("add a value after the operator, e.g. \"VehicleSpeed + Torque\"")),
+            TokenKind::End => {
+                if self.dialect == Dialect::Logic {
+                    return Err(ExprError::new(
+                        ExprErrorKind::Syntax,
+                        "unexpected end of expression",
+                        token.span,
+                    )
+                    .with_expected(&["value", "comparison", "AND", "OR", "NOT", "IF"])
+                    .with_hint(
+                        "add a value or condition after the operator, e.g. \"A > 0 AND B < 1\"",
+                    ));
+                }
+                Err(ExprError::new(
+                    ExprErrorKind::Syntax,
+                    "unexpected end of expression",
+                    token.span,
+                )
+                .with_expected(&["number", "signal name", "function call", "(", "t"])
+                .with_hint("add a value after the operator, e.g. \"VehicleSpeed + Torque\""))
+            }
             _ => Err(self.unexpected("a value")),
         }
     }
@@ -976,6 +1250,16 @@ impl Parser {
                 .with_hint(hint));
             }
         };
+
+        if self.dialect == Dialect::Arithmetic && matches!(spec.kind, FunctionKind::Logic(_)) {
+            return Err(ExprError::new(
+                ExprErrorKind::UnknownFunction,
+                format!("unknown function \"{name}\""),
+                name_span,
+            )
+            .with_token(name)
+            .with_hint("IF/AND/OR/NOT are logic functions; pass the expression with --logic"));
+        }
 
         self.advance(); // (
         let mut args: Vec<Expr> = Vec::new();
@@ -1085,6 +1369,15 @@ fn describe_token(kind: &TokenKind) -> String {
         TokenKind::LParen => "\"(\"".to_string(),
         TokenKind::RParen => "\")\"".to_string(),
         TokenKind::Comma => "\",\"".to_string(),
+        TokenKind::EqEq => "\"==\"".to_string(),
+        TokenKind::NotEq => "\"!=\"".to_string(),
+        TokenKind::Lt => "\"<\"".to_string(),
+        TokenKind::Le => "\"<=\"".to_string(),
+        TokenKind::Gt => "\">\"".to_string(),
+        TokenKind::Ge => "\">=\"".to_string(),
+        TokenKind::And => "\"&&\"".to_string(),
+        TokenKind::Or => "\"||\"".to_string(),
+        TokenKind::Not => "\"!\"".to_string(),
         TokenKind::End => "end of expression".to_string(),
     }
 }
@@ -1140,6 +1433,15 @@ pub enum AggregateFn {
     Max,
 }
 
+/// 逻辑表达式专属函数；只在 [`Dialect::Logic`] 下可用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogicFn {
+    If,
+    And,
+    Or,
+    Not,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FunctionKind {
     Unary(UnaryFn),
@@ -1160,6 +1462,7 @@ pub enum FunctionKind {
     MovSum,
     MovStd,
     Aggregate(AggregateFn),
+    Logic(LogicFn),
 }
 
 impl FunctionKind {
@@ -1177,6 +1480,7 @@ impl FunctionKind {
             FunctionKind::Shift | FunctionKind::Lag | FunctionKind::Lead => "shift",
             FunctionKind::MovMean | FunctionKind::MovSum | FunctionKind::MovStd => "window",
             FunctionKind::Aggregate(_) => "aggregate",
+            FunctionKind::Logic(_) => "logic",
         }
     }
 }
@@ -1624,6 +1928,38 @@ pub const FUNCTIONS: &[FunctionSpec] = &[
         description: "整个窗口的最大值（忽略 NaN）",
         kind: FunctionKind::Aggregate(AggregateFn::Max),
     },
+    FunctionSpec {
+        name: "if",
+        min_args: 3,
+        max_args: 3,
+        signature: "if(cond, then, else)",
+        description: "逻辑表达式：cond 为真时取 then，否则取 else；NaN 视为假",
+        kind: FunctionKind::Logic(LogicFn::If),
+    },
+    FunctionSpec {
+        name: "and",
+        min_args: 2,
+        max_args: usize::MAX,
+        signature: "and(a, b, ...)",
+        description: "逻辑表达式：全部为真时返回 1，否则 0",
+        kind: FunctionKind::Logic(LogicFn::And),
+    },
+    FunctionSpec {
+        name: "or",
+        min_args: 2,
+        max_args: usize::MAX,
+        signature: "or(a, b, ...)",
+        description: "逻辑表达式：任一为真时返回 1，否则 0",
+        kind: FunctionKind::Logic(LogicFn::Or),
+    },
+    FunctionSpec {
+        name: "not",
+        min_args: 1,
+        max_args: 1,
+        signature: "not(x)",
+        description: "逻辑表达式：真值取反，返回 1 或 0",
+        kind: FunctionKind::Logic(LogicFn::Not),
+    },
 ];
 
 pub fn find_function(name: &str) -> Option<&'static FunctionSpec> {
@@ -1691,6 +2027,7 @@ fn eval_node(expr: &Expr, ctx: &EvalContext<'_>, n: usize) -> Result<Vec<f64>, E
                 .map(|value| match op {
                     UnaryOp::Plus => value,
                     UnaryOp::Minus => -value,
+                    UnaryOp::Not => bool_value(!truthy(value)),
                 })
                 .collect())
         }
@@ -1739,6 +2076,20 @@ fn eval_call(
             .collect()),
         FunctionKind::Binary(function) => Ok((0..n)
             .map(|index| apply_binary_function(function, args[0][index], args[1][index]))
+            .collect()),
+        FunctionKind::Logic(function) => Ok((0..n)
+            .map(|index| match function {
+                LogicFn::If => {
+                    if truthy(args[0][index]) {
+                        args[1][index]
+                    } else {
+                        args[2][index]
+                    }
+                }
+                LogicFn::And => bool_value(args.iter().all(|arg| truthy(arg[index]))),
+                LogicFn::Or => bool_value(args.iter().any(|arg| truthy(arg[index]))),
+                LogicFn::Not => bool_value(!truthy(args[0][index])),
+            })
             .collect()),
         FunctionKind::Min => Ok((0..n)
             .map(|index| {
@@ -1885,6 +2236,19 @@ fn eval_call(
     }
 }
 
+/// 逻辑真值：非 0 且非 NaN 为真；0 与 NaN 为假。
+pub fn truthy(value: f64) -> bool {
+    !value.is_nan() && value != 0.0
+}
+
+fn bool_value(value: bool) -> f64 {
+    if value {
+        1.0
+    } else {
+        0.0
+    }
+}
+
 fn apply_binary(op: BinaryOp, a: f64, b: f64) -> f64 {
     match op {
         BinaryOp::Add => a + b,
@@ -1893,6 +2257,14 @@ fn apply_binary(op: BinaryOp, a: f64, b: f64) -> f64 {
         BinaryOp::Div => a / b,
         BinaryOp::Rem => a % b,
         BinaryOp::Pow => a.powf(b),
+        BinaryOp::Eq => bool_value(a == b),
+        BinaryOp::Ne => bool_value(a != b),
+        BinaryOp::Lt => bool_value(a < b),
+        BinaryOp::Le => bool_value(a <= b),
+        BinaryOp::Gt => bool_value(a > b),
+        BinaryOp::Ge => bool_value(a >= b),
+        BinaryOp::And => bool_value(truthy(a) && truthy(b)),
+        BinaryOp::Or => bool_value(truthy(a) || truthy(b)),
     }
 }
 
@@ -2243,6 +2615,9 @@ pub fn infer_unit(expr: &Expr, units: &HashMap<String, Option<String>>) -> Optio
     match &expr.kind {
         ExprKind::Signal { query, .. } => units.get(query).cloned().flatten(),
         ExprKind::Number(_) | ExprKind::Time | ExprKind::Dt | ExprKind::Constant(_, _) => None,
+        ExprKind::Unary {
+            op: UnaryOp::Not, ..
+        } => None,
         ExprKind::Unary { arg, .. } => infer_unit(arg, units),
         ExprKind::Binary { op, left, right } => {
             let left_unit = infer_unit(left, units);
@@ -2258,6 +2633,15 @@ pub fn infer_unit(expr: &Expr, units: &HashMap<String, Option<String>>) -> Optio
                         None
                     }
                 }
+                // 比较与逻辑运算的结果是 0/1，没有单位。
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or => None,
             }
         }
         ExprKind::Call { name, args, .. } => match *name {
@@ -2272,6 +2656,21 @@ pub fn infer_unit(expr: &Expr, units: &HashMap<String, Option<String>>) -> Optio
                 .first()
                 .and_then(|arg| infer_unit(arg, units))
                 .map(|unit| format!("{unit}*s")),
+            "if" => {
+                let mut combined: Option<String> = None;
+                for arg in args.iter().skip(1).take(2) {
+                    // 常数分支（如 IF(cond, speed, 0)）没有单位，不应抹掉信号单位。
+                    if let Some(unit) = infer_unit(arg, units) {
+                        combined = match combined {
+                            None => Some(unit),
+                            Some(existing) if existing == unit => Some(existing),
+                            _ => return None,
+                        };
+                    }
+                }
+                combined
+            }
+            "and" | "or" | "not" => None,
             "min" | "max" | "clamp" | "lerp" => {
                 let mut combined: Option<String> = None;
                 for arg in args {
@@ -2462,5 +2861,144 @@ mod tests {
         assert_eq!(infer_unit(&expr, &units), Some("km/h".to_string()));
         let expr = parse_ok("min(sig(\"speed\"), 0)");
         assert_eq!(infer_unit(&expr, &units), Some("km/h".to_string()));
+    }
+
+    fn eval_logic_text(text: &str, t: &[f64], signals: &HashMap<String, Vec<f64>>) -> Vec<f64> {
+        let expr = parse_logic(text)
+            .unwrap_or_else(|error| panic!("parse logic {text:?} failed: {error:?}"));
+        eval(&expr, &EvalContext { t, signals }).expect("evaluate logic")
+    }
+
+    #[test]
+    fn logic_comparisons_and_boolean_operators() {
+        let t = [0.0, 1.0, 2.0, 3.0];
+        let mut signals = HashMap::new();
+        signals.insert("x".to_string(), vec![-1.0, 0.0, 1.0, 2.0]);
+        signals.insert("y".to_string(), vec![0.0, 1.0, 0.0, 1.0]);
+
+        assert_eq!(
+            eval_logic_text("x > 0", &t, &signals),
+            vec![0.0, 0.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            eval_logic_text("x >= 0 AND y == 1", &t, &signals),
+            vec![0.0, 1.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            eval_logic_text("x >= 0 AND (y == 1)", &t, &signals),
+            vec![0.0, 1.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            eval_logic_text("(x < 0) OR (y)", &t, &signals),
+            vec![1.0, 1.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            eval_logic_text("x < 0 OR y", &t, &signals),
+            vec![1.0, 1.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            eval_logic_text("NOT x", &t, &signals),
+            vec![0.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            eval_logic_text("!x && y", &t, &signals),
+            vec![0.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            eval_logic_text("x != y", &t, &signals),
+            vec![1.0, 1.0, 1.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn logic_not_binds_looser_than_comparison() {
+        let t = [0.0];
+        let mut signals = HashMap::new();
+        signals.insert("x".to_string(), vec![5.0]);
+        // NOT (x > 0) 而不是 (NOT x) > 0。
+        assert_eq!(eval_logic_text("NOT x > 0", &t, &signals), vec![0.0]);
+        assert_eq!(eval_logic_text("NOT (x < 0)", &t, &signals), vec![1.0]);
+    }
+
+    #[test]
+    fn logic_if_selects_branches_and_treats_nan_as_false() {
+        let t = [0.0, 1.0, 2.0];
+        let mut signals = HashMap::new();
+        signals.insert("x".to_string(), vec![-1.0, 0.0, 2.0]);
+        assert_eq!(
+            eval_logic_text("IF(x > 0, x * 10, -1)", &t, &signals),
+            vec![-1.0, -1.0, 20.0]
+        );
+        assert_eq!(
+            eval_logic_text("if(0/0, 1, 2)", &t, &signals),
+            vec![2.0, 2.0, 2.0]
+        );
+        assert_eq!(
+            eval_logic_text("not(0/0)", &t, &signals),
+            vec![1.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            eval_logic_text("and(x > 0, x < 1)", &t, &signals),
+            vec![0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            eval_logic_text("or(x < 0, x >= 2)", &t, &signals),
+            vec![1.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn logic_supports_the_same_math_functions() {
+        let t = [0.0, 1.0, 2.0];
+        let mut signals = HashMap::new();
+        signals.insert("x".to_string(), vec![-4.0, 0.0, 9.0]);
+        assert_eq!(
+            eval_logic_text("IF(abs(x) > 1, sqrt(abs(x)), 0)", &t, &signals),
+            vec![2.0, 0.0, 3.0]
+        );
+        assert_eq!(
+            eval_logic_text("round(x / 2) == 0 AND sin(pi / 2) > 0", &t, &signals),
+            vec![0.0, 1.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn logic_rejects_chained_comparisons() {
+        let error = parse_logic("1 < 2 < 3").unwrap_err();
+        assert_eq!(error.kind, ExprErrorKind::Syntax);
+        assert!(error.message.contains("chained"));
+        assert!(error.hint.as_deref().unwrap_or_default().contains("AND"));
+    }
+
+    #[test]
+    fn logic_rejects_excessive_not_nesting() {
+        let text = format!("{}1", "NOT ".repeat(MAX_DEPTH + 2));
+        let error = parse_logic(&text).unwrap_err();
+        assert_eq!(error.kind, ExprErrorKind::TooComplex);
+    }
+
+    #[test]
+    fn logic_functions_are_not_available_in_arithmetic_mode() {
+        let error = parse("IF(1, 2, 3)").unwrap_err();
+        assert_eq!(error.kind, ExprErrorKind::UnknownFunction);
+        assert!(error
+            .hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("--logic"));
+
+        let error = parse("1 < 2").unwrap_err();
+        assert_eq!(error.kind, ExprErrorKind::Syntax);
+    }
+
+    #[test]
+    fn infers_units_for_if_branches() {
+        let expr = parse_logic("IF(sig(\"speed\") > 0, sig(\"speed\"), 0)").unwrap();
+        let mut units = HashMap::new();
+        units.insert("speed".to_string(), Some("km/h".to_string()));
+        assert_eq!(infer_unit(&expr, &units), Some("km/h".to_string()));
+
+        let expr = parse_logic("sig(\"speed\") > 0").unwrap();
+        assert_eq!(infer_unit(&expr, &units), None);
     }
 }

@@ -15,7 +15,7 @@ src/
   ecma.rs    ECMAScript 兼容的数字→字符串（JSON 字节级对齐的关键）
   json.rs    保持插入顺序的 JSON 值 + 序列化
 tests/
-  cli.rs             75 个端到端测试（真实进程，断言契约）
+  cli.rs             83 个端到端测试（真实进程，断言契约）
   parity.ps1         JS 版 vs Rust 版逐字节对比（191 个用例，另 1 个已知差异跳过）
   parity-mdf3.ps1    MDF3 专项逐字节对比（30 个用例，其中 2 个已知差异跳过）
   fixtures/          两个版本共用的测试数据（含边界用例：NaN / 内嵌换行 / 尾随空字段 / TSV / 魔数伪装 / MDF3 3.00–3.30）
@@ -29,7 +29,7 @@ docs/
 
 ```powershell
 cargo build --release          # 产物：target\release\tsa.exe
-cargo test                     # 68 个单元测试 + 75 个集成测试
+cargo test                     # 76 个单元测试 + 83 个集成测试
 cargo clippy --all-targets     # 无警告
 pwsh -NoProfile -File tests\parity.ps1        # 与 JS 版逐字节对比（需要 node 和 JS 仓库）
 pwsh -NoProfile -File tests\parity-mdf3.ps1   # MDF3 专项对比（同上）
@@ -52,6 +52,8 @@ tsa expr                                   # 表达式语法、函数表、求�
 tsa stats    run.mf4 -s "VehicleSpeed * 3.6"
 tsa stats    run.mf4 -s "VehicleSpeed - CoolantTemp"
 tsa read     run.mf4 -s "deriv(VehicleSpeed)" --max-points 200
+tsa stats    run.mf4 -l "VehicleSpeed > 60 AND CoolantTemp < 100"
+tsa read     run.mf4 -l "IF(VehicleSpeed > 60, VehicleSpeed, 0)" --max-points 200
 ```
 
 CSV 也直接支持，并会自动识别分隔符、表头、时间列与单位：
@@ -86,6 +88,7 @@ tsa signals  legacy.mdf --filter "*Temp*"
 
 全局选项：`--format json|table|csv|ndjson`（csv 仅 `read`）、`--pretty`、`--out <file>`、
 `--quiet`、`--absolute`、`--time-column`、`--delimiter`、`--header/--no-header`、`--engine js|rust`。
+`describe` / `read` / `stats` / `detect` / `write` 另有 `--logic <expr>`（与 `--signal` 二选一）。
 
 完整的参数、输出字段顺序与示例见 [docs/cli-spec.md](docs/cli-spec.md)。
 
@@ -192,11 +195,51 @@ tsa stats run.mf4 -s "=t"                          # 强制表达式（通道也
 
 错误沿用既有错误码，用 `details.kind` 区分：`syntax`、`unknownFunction`、`badArity`、
 `unknownName`、`ambiguousName`、`nonNumeric`、`emptyWindow`、`noTimeAxis`、`nonMonotonic`、
-`tooComplex`、`tooManySamples`、`duplicateSignal`。语法/名字错误还带 `offset`、`line`、
+`tooComplex`、`tooManySamples`、`duplicateSignal`、`duplicateLogic`。语法/名字错误还带 `offset`、`line`、
 `column`、`caret`、`token`、`expected` / `suggestions`，可直接据此修正。
 
 限制：表达式 ≤ 4096 字节、≤ 512 个 AST 节点、≤ 64 层嵌套、栅格 ≤ 2,000,000 个样本；
 `diff/deriv` 阶数 ≤ 64。完整机器可读版本见 `tsa expr`。
+
+## 逻辑表达式（Rust 扩展）
+
+`describe` / `read` / `stats` / `detect` / `write` 还支持独立的 `--logic <expr>`
+（短别名 `-l`）。它和 `--signal` **二选一**，不能同时给出；逻辑表达式里可以使用
+`--signal` 支持的全部数学运算、时间变量和函数。
+
+```powershell
+tsa stats run.mf4 -l "VehicleSpeed > 60"                          # 布尔结果：1/0
+tsa stats run.mf4 -l "VehicleSpeed > 60 AND CoolantTemp < 100"    # AND / OR
+tsa read  run.mf4 -l "NOT (GearStatus == 0)" --max-points 200     # NOT
+tsa read  run.mf4 -l "IF(VehicleSpeed > 60, VehicleSpeed, 0)"     # 条件取值
+tsa stats run.mf4 -l "IF(t > 5, 1, 0)"                            # 只引用时间
+tsa stats run.mf4 -l "IF(abs(diff(VehicleSpeed)) > 2, 1, 0)"      # 数学运算照常可用
+```
+
+### 语法与语义
+
+- 比较：`==`、`!=`、`<`、`<=`、`>`、`>=`；**不支持链式比较**（`a < b < c` 请写成
+  `a < b AND b < c`）。注意相等是 `==`，不是单个 `=`。
+- 逻辑：`AND` / `&&`、`OR` / `||`、`NOT` / `!`；函数形式 `and(a, b, ...)`、
+  `or(a, b, ...)`、`not(x)` 也可以。
+- 条件取值：`IF(cond, then, else)`（大小写不敏感）；`cond` 为真取 `then`，否则取 `else`。
+- 优先级：`OR` < `AND` < `NOT` < 比较 < `+ -` < `* / %` < 一元 `+/-` < `^`。
+  因此 `NOT a > 0` 等价于 `NOT (a > 0)`。
+- 真值：非 0 且非 NaN 为真；`0` 与 `NaN` 为假。比较/AND/OR/NOT 输出 `1.0` 或 `0.0`，
+  `IF` 输出所选分支的数值；NaN 比较遵循 IEEE-754（与任何值比较都为假）。
+- 通道引用、`sig("...")`、`t/time/dt/pi/e/tau`、时间栅格对齐、插值、单位推断与
+  `--signal` 表达式完全一致。`AND` / `OR` / `NOT` / `IF` 是逻辑保留字，通道同名时用
+  `sig("AND")`。
+- 输出与表达式输出一样带 `expression`、`sources[]`、`grid`，并额外带 `"logic": true`；
+  `write` 的通道名取逻辑表达式文本（超长截断到 200 字节）。
+
+逻辑表达式没有「原始通道优先」规则，`--logic` 总是按逻辑方言解析；语法/名字错误同样带
+`details.kind`、`offset`、`line`、`column`、`caret`、`expected`，并额外带
+`details.dialect = "logic"` 和 `details.syntax`（逻辑语法摘要）。完整机器可读版本见
+`tsa expr` 的 `logicGrammar` / `logic` 字段。
+
+`--logic` 是扩展选项：兼容命令的 `schema.commands` 保持逐字节不变，因此它不出现在
+`schema` 里；请用 `tsa stats --help` 或 `tsa expr` 查看完整说明。
 
 ## 写 MDF4（Rust 扩展）
 
@@ -214,6 +257,9 @@ tsa write run.mf4 out.mf4 -s Torque --start 3 --end 4
 
 # 把表达式结果写成新通道（通道名就是表达式文本）
 tsa write run.mf4 out.mf4 -s "VehicleSpeed * 3.6"
+
+# 把逻辑表达式结果写成 0/1 通道
+tsa write run.mf4 out.mf4 -l "IF(VehicleSpeed > 60, 1, 0)"
 ```
 
 - 输出固定为单 data group / 单 channel group：`time`（f64 秒）在前，其后是被写通道（f64）。

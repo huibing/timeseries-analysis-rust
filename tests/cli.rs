@@ -1539,3 +1539,214 @@ fn write_expression_round_trips_and_preserves_metadata() {
     assert_eq!(read.code, 0, "stdout: {}", read.stdout);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- 逻辑表达式
+
+#[test]
+fn logic_stats_reports_a_boolean_series() {
+    let run = tsa(&["stats", &fixture("uniform.mf4"), "-l", "VehicleSpeed > 60"]);
+    assert_eq!(run.code, 0, "stdout: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["signal"], "VehicleSpeed > 60");
+    assert_eq!(payload["data"]["logic"], Value::Bool(true));
+    assert_eq!(payload["data"]["unit"], Value::Null);
+    assert_eq!(payload["data"]["min"], 0.0);
+    assert_eq!(payload["data"]["max"], 1.0);
+    assert_eq!(payload["data"]["sources"][0]["name"], "VehicleSpeed");
+    assert_eq!(payload["data"]["grid"]["mode"], "signal");
+}
+
+#[test]
+fn logic_supports_if_and_math_functions() {
+    let run = tsa(&[
+        "read",
+        &fixture("uniform.mf4"),
+        "-l",
+        "IF(VehicleSpeed > 60, VehicleSpeed * 2, 0)",
+        "--max-points",
+        "0",
+        "--method",
+        "none",
+    ]);
+    assert_eq!(run.code, 0, "stdout: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["logic"], Value::Bool(true));
+    assert_eq!(payload["data"]["unit"], "km/h");
+    let points = payload["data"]["points"].as_array().unwrap();
+    assert_eq!(points[0][1], 0.0);
+    for point in points {
+        let value = point[1].as_f64().unwrap();
+        assert!(value == 0.0 || value > 120.0, "unexpected value {value}");
+    }
+}
+
+#[test]
+fn logic_time_only_uses_the_primary_grid() {
+    let run = tsa(&["stats", &fixture("uniform.mf4"), "-l", "IF(t > 5, 1, 0)"]);
+    assert_eq!(run.code, 0, "stdout: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["logic"], Value::Bool(true));
+    assert_eq!(payload["data"]["grid"]["mode"], "primary");
+    assert!(payload["data"]["sources"].as_array().unwrap().is_empty());
+    assert_eq!(payload["data"]["mean"], 0.4999);
+}
+
+#[test]
+fn logic_rejects_signal_together_and_duplicates() {
+    let both = tsa(&[
+        "stats",
+        &fixture("uniform.mf4"),
+        "-s",
+        "VehicleSpeed",
+        "-l",
+        "VehicleSpeed > 0",
+    ]);
+    assert_eq!(both.code, 2);
+    assert_eq!(both.error_code(), "E_USAGE");
+    assert!(both.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--signal"));
+
+    let duplicate = tsa(&[
+        "stats",
+        &fixture("uniform.mf4"),
+        "-l",
+        "VehicleSpeed > 0",
+        "-l",
+        "VehicleSpeed > 1",
+    ]);
+    assert_eq!(duplicate.code, 2);
+    assert_eq!(
+        duplicate.json()["error"]["details"]["kind"],
+        "duplicateLogic"
+    );
+}
+
+#[test]
+fn logic_errors_include_kind_and_location() {
+    let syntax = tsa(&["stats", &fixture("uniform.mf4"), "-l", "VehicleSpeed >"]);
+    assert_eq!(syntax.code, 2);
+    let payload = syntax.json();
+    assert_eq!(payload["error"]["code"], "E_USAGE");
+    assert_eq!(payload["error"]["details"]["kind"], "syntax");
+    assert_eq!(payload["error"]["details"]["dialect"], "logic");
+    assert!(payload["error"]["details"]["syntax"]
+        .as_str()
+        .unwrap()
+        .starts_with("logic :="));
+
+    let chained = tsa(&["stats", &fixture("uniform.mf4"), "-l", "1 < 2 < 3"]);
+    assert_eq!(chained.code, 2);
+    assert!(chained.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("chained"));
+
+    let name = tsa(&["stats", &fixture("uniform.mf4"), "-l", "NoSuch > 0"]);
+    assert_eq!(name.code, 5);
+    assert_eq!(name.error_code(), "E_SIGNAL_NOT_FOUND");
+    assert_eq!(name.json()["error"]["details"]["kind"], "unknownName");
+
+    let empty = tsa(&["stats", &fixture("uniform.mf4"), "-l", ""]);
+    assert_eq!(empty.code, 2);
+    assert!(empty.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--logic"));
+}
+
+#[test]
+fn logic_write_round_trips() {
+    let dir = temp_dir();
+    let target = dir.join("logic.mf4");
+    let run = tsa(&[
+        "write",
+        &fixture("uniform.mf4"),
+        &target.to_string_lossy(),
+        "-l",
+        "IF(VehicleSpeed > 60, 1, 0)",
+    ]);
+    assert_eq!(run.code, 0, "write failed: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["logic"], Value::Bool(true));
+    assert_eq!(payload["data"]["expression"], "IF(VehicleSpeed > 60, 1, 0)");
+    assert_eq!(
+        payload["data"]["output"]["channels"][0]["name"],
+        "IF(VehicleSpeed > 60, 1, 0)"
+    );
+    assert!(target.exists());
+
+    let read = tsa(&[
+        "read",
+        &target.to_string_lossy(),
+        "-s",
+        "IF(VehicleSpeed > 60, 1, 0)",
+        "--max-points",
+        "0",
+        "--method",
+        "none",
+    ]);
+    assert_eq!(read.code, 0, "stdout: {}", read.stdout);
+    let points = read.json()["data"]["points"].clone();
+    let points = points.as_array().unwrap();
+    assert!(points.iter().all(|point| {
+        let value = point[1].as_f64().unwrap();
+        value == 0.0 || value == 1.0
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn expr_command_documents_logic_syntax() {
+    let run = tsa(&["expr"]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    assert!(payload["data"]["logicGrammar"]
+        .as_str()
+        .unwrap()
+        .contains("logic :="));
+    let logic_functions: Vec<&str> = payload["data"]["logic"]["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert!(logic_functions.contains(&"if"));
+    assert!(logic_functions.contains(&"and"));
+    assert!(logic_functions.contains(&"or"));
+    assert!(logic_functions.contains(&"not"));
+    assert_eq!(
+        payload["data"]["logic"]["semantics"]["truthiness"],
+        "非 0 且非 NaN 为真；0 与 NaN 为假"
+    );
+}
+
+#[test]
+fn logic_option_stays_out_of_compatible_schema_commands() {
+    let run = tsa(&["schema"]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    let commands = payload["data"]["commands"].as_array().unwrap();
+    let stats = commands
+        .iter()
+        .find(|command| command["name"] == "stats")
+        .expect("stats command");
+    assert!(stats["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|option| option["name"] != "logic"));
+    assert!(!stats["usage"].as_str().unwrap().contains("--logic"));
+
+    let extensions = payload["data"]["extensions"].as_array().unwrap();
+    let write = extensions
+        .iter()
+        .find(|command| command["name"] == "write")
+        .expect("write extension");
+    assert!(write["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|option| option["name"] == "logic"));
+}

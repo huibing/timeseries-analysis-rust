@@ -10,7 +10,10 @@ use crate::cli::output::{
     channel_with_stats, file_info, format_name, group_summary, to_iso, SCHEMA_VERSION,
 };
 use crate::cli::resolve::{glob_to_regexp, parse_time_option};
-use crate::cli::signal_expr::{classify_signal, evaluate_signal, ComputedSignal, SignalRequest};
+use crate::cli::signal_expr::{
+    classify_signal, evaluate_signal, evaluate_signal_kind, parse_logic_expression, ComputedSignal,
+    SignalRequest,
+};
 use crate::core::decimate::{decimate, DecimateMethod};
 use crate::core::detect::{
     detect, DetectEvent, DetectorType, OscillationInfo, ResolvedParams, Sensitivity, TrendInfo,
@@ -449,17 +452,83 @@ fn signals_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
 
 // ---------------------------------------------------------------- describe
 
-fn require_signal(ctx: &RunContext) -> Result<String, TsaError> {
-    match ctx.str("signal") {
-        Some(signal) if !signal.is_empty() => Ok(signal.to_string()),
-        _ => Err(usage("missing required option \"--signal\"")),
+/// `--signal` 与 `--logic` 二选一；`--logic` 是独立的逻辑表达式入口。
+#[derive(Clone, Debug)]
+pub(crate) enum SignalQuery {
+    Signal(String),
+    Logic(String),
+}
+
+/// 读取 `--signal` / `--logic`。两者都未提供时返回 `None`；同时提供时报 `E_USAGE`。
+pub(crate) fn signal_query(ctx: &RunContext) -> Result<Option<SignalQuery>, TsaError> {
+    let signal = ctx.str("signal");
+    let logic = ctx.str("logic");
+    let has_signal = signal
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false);
+    let has_logic = logic.map(|value| !value.trim().is_empty()).unwrap_or(false);
+    match (has_signal, has_logic) {
+        (true, true) => Err(usage_with_hint(
+            "options \"--signal\" and \"--logic\" cannot be used together",
+            "use --signal for a channel or arithmetic expression, or --logic for a logic expression",
+        )),
+        (true, false) => Ok(Some(SignalQuery::Signal(signal.unwrap().to_string()))),
+        (false, true) => Ok(Some(SignalQuery::Logic(logic.unwrap().to_string()))),
+        (false, false) => {
+            if logic.is_some() {
+                Err(usage("option \"--logic\" is empty"))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn require_signal_query(ctx: &RunContext) -> Result<SignalQuery, TsaError> {
+    match signal_query(ctx)? {
+        Some(query) => Ok(query),
+        // 保持与旧版逐字节一致：未给 --signal 时仍然报同一条错误。
+        None => Err(usage("missing required option \"--signal\"")),
+    }
+}
+
+pub(crate) enum PreparedSignal {
+    Channel(ChannelInfo),
+    Computed(ComputedSignal),
+}
+
+/// 分类并求值：`--signal` 走「原始通道优先」的旧规则，`--logic` 总是按逻辑方言解析。
+pub(crate) fn prepare_signal(
+    ctx: &RunContext,
+    file: &dyn SeriesFile,
+    query: SignalQuery,
+) -> Result<PreparedSignal, TsaError> {
+    match query {
+        SignalQuery::Signal(text) => match classify_signal(file, &text)? {
+            SignalRequest::Channel(channel) => Ok(PreparedSignal::Channel(channel)),
+            SignalRequest::Expression { ast, text } => {
+                let start = parse_time_option(ctx.str("start"), file, "--start")?;
+                let end = parse_time_option(ctx.str("end"), file, "--end")?;
+                Ok(PreparedSignal::Computed(evaluate_signal(
+                    file, &ast, &text, start, end,
+                )?))
+            }
+        },
+        SignalQuery::Logic(text) => {
+            let (ast, text) = parse_logic_expression(&text)?;
+            let start = parse_time_option(ctx.str("start"), file, "--start")?;
+            let end = parse_time_option(ctx.str("end"), file, "--end")?;
+            Ok(PreparedSignal::Computed(evaluate_signal_kind(
+                file, &ast, &text, start, end, true,
+            )?))
+        }
     }
 }
 
 fn describe_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
-    let signal = require_signal(ctx)?;
-    with_file(ctx, |file| match classify_signal(file, &signal)? {
-        SignalRequest::Channel(channel) => {
+    let query = require_signal_query(ctx)?;
+    with_file(ctx, |file| match prepare_signal(ctx, file, query)? {
+        PreparedSignal::Channel(channel) => {
             if !channel.numeric {
                 return Err(TsaError::new(
                     ErrorCode::NotNumeric,
@@ -472,11 +541,8 @@ fn describe_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
             let max_points = ctx.num("max-points").unwrap_or(0.0);
             describe_channel(file, channel, start, end, max_points)
         }
-        SignalRequest::Expression { ast, text } => {
-            let start = parse_time_option(ctx.str("start"), file, "--start")?;
-            let end = parse_time_option(ctx.str("end"), file, "--end")?;
+        PreparedSignal::Computed(computed) => {
             let max_points = ctx.num("max-points").unwrap_or(0.0);
-            let computed = evaluate_signal(file, &ast, &text, start, end)?;
             describe_expression(file, computed, max_points)
         }
     })
@@ -649,9 +715,9 @@ fn describe_expression(
 // ---------------------------------------------------------------- read
 
 fn read_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
-    let signal = require_signal(ctx)?;
-    with_file(ctx, |file| match classify_signal(file, &signal)? {
-        SignalRequest::Channel(channel) => {
+    let query = require_signal_query(ctx)?;
+    with_file(ctx, |file| match prepare_signal(ctx, file, query)? {
+        PreparedSignal::Channel(channel) => {
             if !channel.numeric {
                 return Err(TsaError::new(
                     ErrorCode::NotNumeric,
@@ -663,12 +729,7 @@ fn read_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
             let end = parse_time_option(ctx.str("end"), file, "--end")?;
             read_channel_signal(ctx, file, channel, start, end)
         }
-        SignalRequest::Expression { ast, text } => {
-            let start = parse_time_option(ctx.str("start"), file, "--start")?;
-            let end = parse_time_option(ctx.str("end"), file, "--end")?;
-            let computed = evaluate_signal(file, &ast, &text, start, end)?;
-            read_expression(ctx, file, computed)
-        }
+        PreparedSignal::Computed(computed) => read_expression(ctx, file, computed),
     })
 }
 
@@ -780,9 +841,9 @@ fn read_expression(
 // ---------------------------------------------------------------- stats
 
 fn stats_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
-    let signal = require_signal(ctx)?;
-    with_file(ctx, |file| match classify_signal(file, &signal)? {
-        SignalRequest::Channel(channel) => {
+    let query = require_signal_query(ctx)?;
+    with_file(ctx, |file| match prepare_signal(ctx, file, query)? {
+        PreparedSignal::Channel(channel) => {
             if !channel.numeric {
                 return Err(TsaError::new(
                     ErrorCode::NotNumeric,
@@ -793,12 +854,7 @@ fn stats_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
             let end = parse_time_option(ctx.str("end"), file, "--end")?;
             stats_channel(ctx, file, channel, start, end)
         }
-        SignalRequest::Expression { ast, text } => {
-            let start = parse_time_option(ctx.str("start"), file, "--start")?;
-            let end = parse_time_option(ctx.str("end"), file, "--end")?;
-            let computed = evaluate_signal(file, &ast, &text, start, end)?;
-            stats_expression(ctx, file, computed)
-        }
+        PreparedSignal::Computed(computed) => stats_expression(ctx, file, computed),
     })
 }
 
@@ -891,7 +947,7 @@ fn stats_expression(
 // ---------------------------------------------------------------- detect
 
 fn detect_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
-    let signal = require_signal(ctx)?;
+    let query = require_signal_query(ctx)?;
 
     let raw_detectors: Vec<String> = ctx
         .str("detectors")
@@ -920,8 +976,8 @@ fn detect_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
         .filter_map(|item| DetectorType::parse(item))
         .collect();
 
-    with_file(ctx, |file| match classify_signal(file, &signal)? {
-        SignalRequest::Channel(channel) => {
+    with_file(ctx, |file| match prepare_signal(ctx, file, query)? {
+        PreparedSignal::Channel(channel) => {
             if !channel.numeric {
                 return Err(TsaError::new(
                     ErrorCode::NotNumeric,
@@ -932,12 +988,7 @@ fn detect_run(ctx: &RunContext) -> Result<CommandResult, TsaError> {
             let end = parse_time_option(ctx.str("end"), file, "--end")?;
             detect_channel(ctx, file, channel, start, end, detectors.clone())
         }
-        SignalRequest::Expression { ast, text } => {
-            let start = parse_time_option(ctx.str("start"), file, "--start")?;
-            let end = parse_time_option(ctx.str("end"), file, "--end")?;
-            let computed = evaluate_signal(file, &ast, &text, start, end)?;
-            detect_expression(ctx, file, computed, detectors)
-        }
+        PreparedSignal::Computed(computed) => detect_expression(ctx, file, computed, detectors),
     })
 }
 
@@ -1095,7 +1146,12 @@ fn schema_run(_ctx: &RunContext) -> Result<CommandResult, TsaError> {
                     }
                 })
                 .collect();
-            let options: Vec<Value> = command.options.iter().map(option_schema).collect();
+            let options: Vec<Value> = command
+                .options
+                .iter()
+                .filter(|option| !option.schema_hidden)
+                .map(option_schema)
+                .collect();
             crate::obj! {
                 "name" => command.name,
                 "summary" => command.summary,
@@ -1148,7 +1204,12 @@ fn schema_run(_ctx: &RunContext) -> Result<CommandResult, TsaError> {
                     }
                 })
                 .collect();
-            let options: Vec<Value> = command.options.iter().map(option_schema).collect();
+            let options: Vec<Value> = command
+                .options
+                .iter()
+                .filter(|option| !option.schema_hidden)
+                .map(option_schema)
+                .collect();
             crate::obj! {
                 "name" => command.name,
                 "summary" => command.summary,
@@ -1255,6 +1316,13 @@ fn build_commands() -> Vec<CommandSpec> {
                 args: vec![ArgSpec::required("file", "测量文件")],
                 options: vec![
                     OptionSpec::new("signal", OptionType::Str, "信号名 / 全路径 / 唯一前缀").alias("s"),
+                    OptionSpec::new(
+                        "logic",
+                        OptionType::Str,
+                        "逻辑表达式（IF/NOT/AND/OR/比较），与 --signal 二选一",
+                    )
+                    .alias("l")
+                    .schema_hidden(),
                     OptionSpec::new("start", OptionType::Str, "起始时间（秒或 ISO-8601）"),
                     OptionSpec::new("end", OptionType::Str, "结束时间（秒或 ISO-8601）"),
                     OptionSpec::new("max-points", OptionType::Number, ">0 时先抽稀再分析")
@@ -1270,6 +1338,13 @@ fn build_commands() -> Vec<CommandSpec> {
                 args: vec![ArgSpec::required("file", "测量文件")],
                 options: vec![
                     OptionSpec::new("signal", OptionType::Str, "信号名 / 全路径 / 唯一前缀").alias("s"),
+                    OptionSpec::new(
+                        "logic",
+                        OptionType::Str,
+                        "逻辑表达式（IF/NOT/AND/OR/比较），与 --signal 二选一",
+                    )
+                    .alias("l")
+                    .schema_hidden(),
                     OptionSpec::new("start", OptionType::Str, "起始时间（秒或 ISO-8601）"),
                     OptionSpec::new("end", OptionType::Str, "结束时间（秒或 ISO-8601）"),
                     OptionSpec::new("max-points", OptionType::Number, "返回上限，0 表示不抽稀")
@@ -1291,6 +1366,13 @@ fn build_commands() -> Vec<CommandSpec> {
                 args: vec![ArgSpec::required("file", "测量文件")],
                 options: vec![
                     OptionSpec::new("signal", OptionType::Str, "信号名 / 全路径 / 唯一前缀").alias("s"),
+                    OptionSpec::new(
+                        "logic",
+                        OptionType::Str,
+                        "逻辑表达式（IF/NOT/AND/OR/比较），与 --signal 二选一",
+                    )
+                    .alias("l")
+                    .schema_hidden(),
                     OptionSpec::new("start", OptionType::Str, "起始时间（秒或 ISO-8601）"),
                     OptionSpec::new("end", OptionType::Str, "结束时间（秒或 ISO-8601）"),
                 ],
@@ -1304,6 +1386,13 @@ fn build_commands() -> Vec<CommandSpec> {
                 args: vec![ArgSpec::required("file", "测量文件")],
                 options: vec![
                     OptionSpec::new("signal", OptionType::Str, "信号名 / 全路径 / 唯一前缀").alias("s"),
+                    OptionSpec::new(
+                        "logic",
+                        OptionType::Str,
+                        "逻辑表达式（IF/NOT/AND/OR/比较），与 --signal 二选一",
+                    )
+                    .alias("l")
+                    .schema_hidden(),
                     OptionSpec::new("detectors", OptionType::Str, "启用的检测器（逗号分隔）")
                         .default(DefaultValue::Str("step,spike,gap,flatline")),
                     OptionSpec::new("sensitivity", OptionType::Enum, "灵敏度预设")
