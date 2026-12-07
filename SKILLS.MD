@@ -50,6 +50,7 @@
 | 列出/搜索信号 | `tsa signals run.mf4 --filter "*Temp*" --limit 20` |
 | 看某个信号的质量 | `tsa describe run.mf4 -s VehicleSpeed` |
 | 看统计量 | `tsa stats run.mf4 -s VehicleSpeed --start 3 --end 4` |
+| 看主频/频谱峰值 | `tsa stats run.mf4 -s VehicleSpeed --fft --fft-peaks 5` |
 | 找尖峰/阶跃/缺口/卡死/振荡 | `tsa detect run.mf4 -s VehicleSpeed --sensitivity high` |
 | 看异常附近的原始点 | `tsa read run.mf4 -s VehicleSpeed --start 2.9 --end 3.1 --max-points 0 --method none` |
 | 多信号运算 | `tsa stats run.mf4 -s "VehicleSpeed - CoolantTemp"` |
@@ -268,7 +269,8 @@ tsa read run.mf4 -s <signal> [--start s] [--end s] [--max-points 2000] [--method
 ### 4.6 `stats`
 
 ```powershell
-tsa stats run.mf4 -s <signal> [--start s] [--end s]
+tsa stats run.mf4 -s <signal> [--start s] [--end s] `
+  [--fft] [--fft-window hann|hamming|rect] [--fft-detrend none|mean|linear] [--fft-peaks N]
 ```
 
 字段：`count/valid/nan/min/max/mean/std/rms/median/percentiles/first/last/slope/integral/zeroCrossings/missing`。
@@ -277,6 +279,11 @@ tsa stats run.mf4 -s <signal> [--start s] [--end s]
 - `integral` 是有效样本上的累计梯形积分。
 - `missing` = 窗口内应有样本数 − 实际参与计算样本数。
 - 支持表达式和 `--logic`。
+- `--fft` 追加 `fft` 对象：`dominantFrequency/dominantPeriod/dominantAmplitude`、
+  `peaks[]`、`sampleRate/resolution/nyquist`、`window/detrend/resampled`。
+- `--fft-detrend linear` 适合带斜坡/趋势的信号；默认 `mean` 只去均值。
+- 非均匀时间轴会按中位 `dt` 线性重采样，缺口被插值桥接；`resampled=true`。
+- 样本不足 4 个报 `E_EMPTY`，时间轴非单调报 `E_PARSE`。
 
 ### 4.7 `detect`
 
@@ -584,6 +591,25 @@ tsa read run.mf4 -s VehicleSpeed --start 3 --end 4 --max-points 0 --method none 
 tsa write run.mf4 out.mf4 -s VehicleSpeed --start 3 --end 4 --compression 6
 ```
 
+### 7.13 主频 / 频谱
+
+```powershell
+tsa stats run.mf4 -s VehicleSpeed --fft
+tsa stats run.mf4 -s VehicleSpeed --fft --fft-detrend linear --fft-peaks 10
+tsa stats run.mf4 -s "=sin(2*pi*5*t)" --fft
+```
+
+看：
+
+- `fft.dominantFrequency` / `fft.dominantPeriod`：主频与周期（不含直流）。
+- `fft.dominantAmplitude` / `fft.peaks[].amplitude`：归一化峰值幅度。
+- `fft.resolution` / `fft.nyquist`：频率分辨率与奈奎斯特频率；主频精度约 ±`resolution/2`。
+- `fft.resampled`：`true` 表示时间轴不均匀、做过线性重采样。
+- `fft.peaks[]` 按功率降序，`relativePower` 是峰值占总功率的比例。
+
+带斜坡/趋势的信号先 `--fft-detrend linear`，否则低频趋势会占主导。窗口越短，频率分辨率越粗；
+要分辨两个接近的频率，用更长的 `--start/--end` 窗口。
+
 ---
 
 ## 8. 错误处理与自我修正
@@ -661,6 +687,8 @@ Agent 的上下文很贵，按以下顺序升级信息粒度：
 14. **MDF3 只读**；`write` 输出固定 MDF4。
 15. **`--engine js|rust` 只影响适配器身份**，底层都是 `mf4_parse`。
 16. **`--logic` 不出现在兼容命令的 `schema.commands` 里**；用 `--help` / `tsa expr` 查看。
+17. **`--fft` 的默认去趋势是 `mean`**：信号带斜坡时低频趋势会盖过真正的振荡，用
+    `--fft-detrend linear`；非均匀时间轴会被重采样，`fft.resampled=true` 时要留意缺口插值。
 
 ---
 
@@ -673,6 +701,7 @@ tsa inspect run.mf4
 tsa signals run.mf4 --limit 20
 tsa describe run.mf4 -s VehicleSpeed
 tsa stats run.mf4 -s VehicleSpeed
+tsa stats run.mf4 -s VehicleSpeed --fft --fft-peaks 3
 tsa detect run.mf4 -s VehicleSpeed --sensitivity high
 ```
 

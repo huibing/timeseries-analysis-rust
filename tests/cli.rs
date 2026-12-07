@@ -18,7 +18,12 @@ fn fixture(name: &str) -> String {
 }
 
 fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("tsa-it-{}-{}", std::process::id(), unique()));
+    // 用 Cargo 的目标目录，避免系统临时目录在受限环境里不可写。
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "tsa-it-{}-{}",
+        std::process::id(),
+        unique()
+    ));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -425,6 +430,108 @@ fn stats_matches_the_reference_summary() {
     assert!((stats["std"].as_f64().unwrap() - 5.802738193385245).abs() < 1e-9);
     assert_eq!(stats["missing"], 0);
     assert_eq!(payload["data"]["range"]["start"], 0.0);
+}
+
+#[test]
+fn stats_fft_reports_a_dominant_sine() {
+    let dir = temp_dir();
+    let path = dir.join("sine.csv");
+    let sample_rate = 1024.0;
+    let samples = 1024usize;
+    let mut text = String::from("time,value\n");
+    for i in 0..samples {
+        let t = i as f64 / sample_rate;
+        let y = 10.0
+            + 2.0 * (2.0 * std::f64::consts::PI * 32.0 * t).sin()
+            + 0.5 * (2.0 * std::f64::consts::PI * 96.0 * t).sin()
+            + 0.25 * (2.0 * std::f64::consts::PI * 160.0 * t).sin();
+        text.push_str(&format!("{t},{y}\n"));
+    }
+    std::fs::write(&path, text).expect("write sine fixture");
+
+    let run = tsa(&[
+        "stats",
+        path.to_str().unwrap(),
+        "-s",
+        "value",
+        "--fft",
+        "--fft-peaks",
+        "3",
+    ]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    let payload = run.json();
+    let fft = &payload["data"]["fft"];
+    assert_eq!(fft["samples"], 1024);
+    assert_eq!(fft["paddedSamples"], 1024);
+    assert!((fft["sampleRate"].as_f64().unwrap() - 1024.0).abs() < 1e-9);
+    assert!((fft["dominantFrequency"].as_f64().unwrap() - 32.0).abs() < 1e-6);
+    assert!((fft["dominantPeriod"].as_f64().unwrap() - 1.0 / 32.0).abs() < 1e-9);
+    assert!((fft["dominantAmplitude"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+    let peaks = fft["peaks"].as_array().expect("peaks");
+    assert_eq!(peaks.len(), 3);
+    assert_eq!(peaks[0]["frequency"], 32.0);
+    assert_eq!(peaks[0]["bin"], 32);
+    assert!(peaks[0]["relativePower"].as_f64().unwrap() > 0.0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stats_fft_works_on_expression_input() {
+    let run = tsa(&[
+        "stats",
+        &fixture("uniform.mf4"),
+        "-s",
+        "=sin(2*pi*5*t)",
+        "--fft",
+        "--fft-peaks",
+        "1",
+    ]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    let payload = run.json();
+    let fft = &payload["data"]["fft"];
+    assert!(fft.is_object());
+    assert!((fft["dominantFrequency"].as_f64().unwrap() - 5.0).abs() < 0.1);
+    assert_eq!(fft["peaks"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn stats_fft_rejects_a_non_monotonic_time_axis() {
+    let run = tsa(&["stats", &fixture("backwards.csv"), "-s", "v", "--fft"]);
+    assert_eq!(run.code, 4);
+    let payload = run.json();
+    assert_eq!(payload["error"]["code"], "E_PARSE");
+    assert_eq!(payload["error"]["details"]["kind"], "nonMonotonic");
+}
+
+#[test]
+fn stats_fft_rejects_too_few_samples() {
+    let run = tsa(&["stats", &fixture("single.csv"), "-s", "v", "--fft"]);
+    assert_eq!(run.code, 6);
+    let payload = run.json();
+    assert_eq!(payload["error"]["code"], "E_EMPTY");
+    assert_eq!(payload["error"]["details"]["kind"], "tooFewSamples");
+}
+
+#[test]
+fn stats_fft_validates_the_peak_count() {
+    let run = tsa(&[
+        "stats",
+        &fixture("uniform.mf4"),
+        "-s",
+        "VehicleSpeed",
+        "--fft",
+        "--fft-peaks",
+        "-1",
+    ]);
+    assert_eq!(run.code, 2);
+    assert_eq!(run.error_code(), "E_USAGE");
+    assert!(run
+        .json()
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .contains("--fft-peaks"));
 }
 
 #[test]
@@ -1719,6 +1826,32 @@ fn expr_command_documents_logic_syntax() {
     assert_eq!(
         payload["data"]["logic"]["semantics"]["truthiness"],
         "非 0 且非 NaN 为真；0 与 NaN 为假"
+    );
+}
+
+#[test]
+fn fft_options_stay_out_of_compatible_schema_commands() {
+    let run = tsa(&["schema"]);
+    assert_eq!(run.code, 0);
+    let payload = run.json();
+    let commands = payload["data"]["commands"].as_array().unwrap();
+    let stats = commands
+        .iter()
+        .find(|command| command["name"] == "stats")
+        .expect("stats command");
+    for name in ["fft", "fft-window", "fft-detrend", "fft-peaks"] {
+        assert!(
+            stats["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|option| option["name"] != name),
+            "{name} must stay out of schema"
+        );
+    }
+    assert_eq!(
+        stats["examples"],
+        serde_json::json!(["tsa stats run.mf4 -s CoolantTemp"])
     );
 }
 

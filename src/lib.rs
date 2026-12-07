@@ -17,6 +17,10 @@ pub use crate::core::detect::{
     DetectorType, OscillationInfo, ResolvedParams, Sensitivity, TrendInfo,
 };
 pub use crate::core::errors::{ErrorCode, TsaError};
+pub use crate::core::fft::{
+    analyze as analyze_fft, FftAnalysis, FftDetrend, FftError, FftOptions, FftWindow, SpectralPeak,
+    MAX_FFT_SAMPLES, MIN_FFT_SAMPLES,
+};
 pub use crate::core::stats::{
     compute_quality, compute_stats, ConstantRun, Percentiles, QualityInfo, SummaryStats,
 };

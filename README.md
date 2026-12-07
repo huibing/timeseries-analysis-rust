@@ -14,7 +14,7 @@ src/
   ecma.rs    ECMAScript 风格的数字→字符串（整数、指数阈值、-0、NaN/Infinity）
   json.rs    保持插入顺序的 JSON 值 + 序列化
 tests/
-  cli.rs             83 个端到端测试（真实进程，断言契约）
+  cli.rs             89 个端到端测试（真实进程，断言契约）
   fixtures/          测试数据（含边界用例：NaN / 内嵌换行 / 尾随空字段 / TSV / 魔数伪装 / MDF3 3.00–3.30）
 docs/
   cli-spec.md          完整命令行契约
@@ -26,7 +26,7 @@ docs/
 
 ```powershell
 cargo build --release          # 产物：target\release\tsa.exe
-cargo test                     # 76 个单元测试 + 83 个集成测试
+cargo test                     # 85 个单元测试 + 89 个集成测试
 cargo clippy --all-targets     # 无警告
 ```
 
@@ -40,6 +40,7 @@ tsa signals  run.mf4 --filter "*Temp*"     # 信号清单（默认按名称排�
 tsa describe run.mf4 -s VehicleSpeed       # 单信号画像：时间轴质量、缺口、统计、恒定段
 tsa read     run.mf4 -s VehicleSpeed --max-points 200 --format csv
 tsa stats    run.mf4 -s VehicleSpeed --start 3 --end 4
+tsa stats    run.mf4 -s VehicleSpeed --fft --fft-peaks 3
 tsa detect   run.mf4 -s VehicleSpeed --sensitivity high
 tsa formats                                # 已注册格式及其能力
 tsa schema                                 # 机器可读的命令 / 参数 / 错误码描述
@@ -75,7 +76,7 @@ tsa signals  legacy.mdf --filter "*Temp*"
 | `signals` | 通道清单：名称、单位、dtype、角色、样本数、时间范围、统计 |
 | `describe` | 单信号画像：时间轴质量、重复时间戳、缺口、统计、恒定段 |
 | `read` | 采样点（默认 minmax 保极值抽稀，可 `--method stride/lttb/none`） |
-| `stats` | min/max/mean/std/rms/分位数/斜率/积分/过零 |
+| `stats` | min/max/mean/std/rms/分位数/斜率/积分/过零；`--fft` 加频谱 |
 | `detect` | step / spike / gap / flatline / oscillation 事件检测 + 趋势 |
 | `schema` | 自描述：命令、参数、错误码、格式 |
 | `write` | 把信号写成 MDF4 |
@@ -235,6 +236,60 @@ tsa stats run.mf4 -l "IF(abs(diff(VehicleSpeed)) > 2, 1, 0)"      # 数学运算
 `tsa expr` 的 `logicGrammar` / `logic` 字段。
 
 `--logic` 的完整说明见 `tsa stats --help` 或 `tsa expr`。
+
+## 频谱分析（FFT）
+
+`stats` 加 `--fft` 会在统计量之后追加一个 `fft` 对象，给出主频、周期、幅度和单边幅度谱的峰值：
+
+```powershell
+tsa stats run.mf4 -s VehicleSpeed --fft
+tsa stats run.mf4 -s VehicleSpeed --fft --fft-peaks 10
+tsa stats run.mf4 -s VehicleSpeed --fft --fft-detrend linear
+tsa stats run.mf4 -s "=sin(2*pi*5*t)" --fft
+```
+
+```json
+"fft": {
+  "samples": 10000,
+  "paddedSamples": 16384,
+  "sampleInterval": 0.001,
+  "sampleRate": 1000,
+  "duration": 9.999,
+  "resolution": 0.06103515625,
+  "nyquist": 500,
+  "window": "hann",
+  "detrend": "mean",
+  "resampled": false,
+  "dominantFrequency": 10.009765625,
+  "dominantPeriod": 0.09990243902439025,
+  "dominantAmplitude": 2.0,
+  "dominantPower": 2.0,
+  "totalPower": 2.1,
+  "peaks": [
+    {
+      "frequency": 10.009765625,
+      "period": 0.09990243902439025,
+      "amplitude": 2.0,
+      "power": 2.0,
+      "relativePower": 0.9523809523809523,
+      "bin": 164
+    }
+  ]
+}
+```
+
+- `--fft-window hann|hamming|rect`：窗函数，默认 `hann`。`rect` 不抑制泄漏，但单频幅度最直接。
+- `--fft-detrend none|mean|linear`：去趋势方式，默认 `mean`。信号带斜坡/趋势时用 `linear`，
+  否则低频趋势会占主导；`none` 会保留直流。
+- `--fft-peaks N`：峰值列表长度，默认 5；`0` 表示不输出 `peaks`。
+- 时间轴必须是单调的；非均匀时间轴会按中位采样间隔线性重采样，缺口用线性插值桥接，
+  此时 `resampled=true`。`samples` 是均匀栅格样本数，`paddedSamples` 是零填充后的 FFT 长度。
+- `resolution = sampleRate / paddedSamples`，主频/峰值频率的精度约为 ±`resolution/2`。
+- `dominant*` 与 `totalPower` 都排除直流分量；`peaks` 是单边谱的局部极大值，按功率降序，
+  `relativePower = power / totalPower`。
+- `fft` 位于 `missing` 之后、`--absolute` 的 `startIso/endIso` 之前。
+- 样本不足 4 个报 `E_EMPTY`；时间轴非单调报 `E_PARSE`；重采样栅格超过 2,000,000 点报
+  `E_USAGE`，用 `--start/--end` 缩小窗口即可。
 
 ## 写 MDF4
 

@@ -19,6 +19,10 @@ use crate::core::detect::{
     detect, DetectEvent, DetectorType, OscillationInfo, ResolvedParams, Sensitivity, TrendInfo,
 };
 use crate::core::errors::{usage, usage_with_hint, ErrorCode, TsaError, ERROR_CODE_TABLE};
+use crate::core::fft::{
+    analyze as analyze_fft, FftAnalysis, FftDetrend, FftError, FftOptions, FftWindow, SpectralPeak,
+    MAX_FFT_SAMPLES,
+};
 use crate::core::stats::{
     compute_quality, compute_stats, ConstantRun, Percentiles, QualityInfo, SummaryStats,
 };
@@ -174,6 +178,114 @@ fn stats_value(stats: &SummaryStats) -> Value {
         Value::from(stats.zero_crossings),
     );
     Value::Obj(map)
+}
+
+fn fft_options(ctx: &RunContext) -> Result<Option<FftOptions>, TsaError> {
+    let peaks = ctx.num("fft-peaks").unwrap_or(5.0);
+    if !peaks.is_finite() || peaks < 0.0 || peaks.fract() != 0.0 || peaks > 1000.0 {
+        return Err(usage_with_hint(
+            format!(
+                "option \"--fft-peaks\" expects an integer between 0 and 1000, got {}",
+                crate::ecma::number_to_string(peaks)
+            ),
+            "use --fft-peaks 0 to disable the peak list",
+        ));
+    }
+    let window = ctx
+        .str("fft-window")
+        .and_then(FftWindow::parse)
+        .unwrap_or(FftWindow::Hann);
+    let detrend = ctx
+        .str("fft-detrend")
+        .and_then(FftDetrend::parse)
+        .unwrap_or(FftDetrend::Mean);
+    if !ctx.flag("fft") {
+        return Ok(None);
+    }
+    Ok(Some(FftOptions {
+        window,
+        detrend,
+        peaks: peaks as usize,
+        max_samples: MAX_FFT_SAMPLES,
+    }))
+}
+
+fn fft_error(error: FftError) -> TsaError {
+    match error {
+        FftError::TooFewSamples { samples, required } => TsaError::new(
+            ErrorCode::Empty,
+            format!("FFT needs at least {required} valid samples, got {samples}"),
+        )
+        .with_hint("widen the --start/--end window or omit --fft")
+        .with_details(crate::obj! {
+            "kind" => "tooFewSamples",
+            "samples" => samples,
+            "required" => required,
+        }),
+        FftError::NoTimeAxis => TsaError::new(
+            ErrorCode::Empty,
+            "FFT needs a time axis with a positive sample interval",
+        )
+        .with_hint("check the time column; at least two distinct timestamps are required")
+        .with_details(crate::obj! { "kind" => "noTimeAxis" }),
+        FftError::NonMonotonic { index } => TsaError::new(
+            ErrorCode::Parse,
+            format!("FFT requires a monotonic time axis (sample {index} goes backwards)"),
+        )
+        .with_hint("sort the time column or analyze a monotonic window")
+        .with_details(crate::obj! { "kind" => "nonMonotonic", "index" => index }),
+        FftError::TooManySamples { samples, limit } => TsaError::new(
+            ErrorCode::Usage,
+            format!("FFT grid would have {samples} samples, above the {limit} limit"),
+        )
+        .with_hint("narrow the --start/--end window or raise the sample interval")
+        .with_details(crate::obj! {
+            "kind" => "tooManySamples",
+            "samples" => samples,
+            "limit" => limit,
+        }),
+    }
+}
+
+fn spectral_peak_value(peak: &SpectralPeak) -> Value {
+    crate::obj! {
+        "frequency" => peak.frequency,
+        "period" => peak.period,
+        "amplitude" => peak.amplitude,
+        "power" => peak.power,
+        "relativePower" => peak.relative_power,
+        "bin" => peak.bin,
+    }
+}
+
+fn fft_value(analysis: &FftAnalysis) -> Value {
+    crate::obj! {
+        "samples" => analysis.samples,
+        "paddedSamples" => analysis.padded_samples,
+        "sampleInterval" => analysis.sample_interval,
+        "sampleRate" => analysis.sample_rate,
+        "duration" => analysis.duration,
+        "resolution" => analysis.resolution,
+        "nyquist" => analysis.nyquist,
+        "window" => analysis.window.as_str(),
+        "detrend" => analysis.detrend.as_str(),
+        "resampled" => analysis.resampled,
+        "dominantFrequency" => analysis.dominant_frequency,
+        "dominantPeriod" => analysis.dominant_period,
+        "dominantAmplitude" => analysis.dominant_amplitude,
+        "dominantPower" => analysis.dominant_power,
+        "totalPower" => analysis.total_power,
+        "peaks" => Value::Arr(analysis.peaks.iter().map(spectral_peak_value).collect()),
+    }
+}
+
+fn compute_fft_value(ctx: &RunContext, t: &[f64], y: &[f64]) -> Result<Option<Value>, TsaError> {
+    let options = match fft_options(ctx)? {
+        Some(options) => options,
+        None => return Ok(None),
+    };
+    let analysis = analyze_fft(t, y, &options).map_err(fft_error)?;
+    Ok(Some(fft_value(&analysis)))
 }
 
 fn constant_run_value(run: &ConstantRun) -> Value {
@@ -877,6 +989,7 @@ fn stats_channel(
     }
 
     let stats = compute_stats(&data.t, &data.y);
+    let fft = compute_fft_value(ctx, &data.t, &data.y)?;
     let range_start = data.t[0];
     let range_end = data.t[data.t.len() - 1];
     let missing = data.total_samples.saturating_sub(data.t.len());
@@ -893,6 +1006,9 @@ fn stats_channel(
             insert_all(map, stats_map);
         }
         map.insert("missing".to_string(), Value::from(missing));
+        if let Some(fft) = fft {
+            map.insert("fft".to_string(), fft);
+        }
         insert_all(map, add_absolute_range(ctx, file, range_start, range_end));
     }
     Ok(CommandResult {
@@ -919,6 +1035,7 @@ fn stats_expression(
     }
 
     let stats = compute_stats(&data.t, &data.y);
+    let fft = compute_fft_value(ctx, &data.t, &data.y)?;
     let range_start = data.t[0];
     let range_end = data.t[data.t.len() - 1];
     let missing = data.total_samples.saturating_sub(data.t.len());
@@ -935,6 +1052,9 @@ fn stats_expression(
             insert_all(map, stats_map);
         }
         map.insert("missing".to_string(), Value::from(missing));
+        if let Some(fft) = fft {
+            map.insert("fft".to_string(), fft);
+        }
         insert_all(map, metadata);
         insert_all(map, add_absolute_range(ctx, file, range_start, range_end));
     }
@@ -1375,6 +1495,32 @@ fn build_commands() -> Vec<CommandSpec> {
                     .schema_hidden(),
                     OptionSpec::new("start", OptionType::Str, "起始时间（秒或 ISO-8601）"),
                     OptionSpec::new("end", OptionType::Str, "结束时间（秒或 ISO-8601）"),
+                    OptionSpec::new("fft", OptionType::Bool, "额外计算 FFT 频谱（输出 fft 对象）")
+                        .default(DefaultValue::Bool(false))
+                        .schema_hidden(),
+                    OptionSpec::new(
+                        "fft-window",
+                        OptionType::Enum,
+                        "FFT 窗函数（hann 适合一般频谱，rect 幅度最直接）",
+                    )
+                    .values(&["hann", "hamming", "rect"])
+                    .default(DefaultValue::Str("hann"))
+                    .schema_hidden(),
+                    OptionSpec::new(
+                        "fft-detrend",
+                        OptionType::Enum,
+                        "FFT 去趋势方式（mean 去均值，linear 去线性趋势）",
+                    )
+                    .values(&["none", "mean", "linear"])
+                    .default(DefaultValue::Str("mean"))
+                    .schema_hidden(),
+                    OptionSpec::new(
+                        "fft-peaks",
+                        OptionType::Number,
+                        "FFT 峰值列表长度（0 表示不输出 peaks）",
+                    )
+                    .default(DefaultValue::Num(5.0))
+                    .schema_hidden(),
                 ],
                 examples: vec!["tsa stats run.mf4 -s CoolantTemp"],
                 run: stats_run,

@@ -5,6 +5,7 @@ pub mod decimate;
 pub mod detect;
 pub mod errors;
 pub mod expr;
+pub mod fft;
 pub mod numeric;
 pub mod stats;
 pub mod time_axis;

@@ -158,6 +158,32 @@ pub fn command_help(command: &crate::cli::args::CommandSpec) -> String {
         );
         lines.push("  完整语法与函数表    tsa expr".to_string());
     }
+    if command.options.iter().any(|option| option.name == "fft") {
+        lines.push(String::new());
+        lines.push("FFT SPECTRUM".to_string());
+        lines.push("  --fft               输出 fft 对象：主频、周期、幅度、单边谱峰值".to_string());
+        lines.push(
+            "  --fft-window        窗函数 hann（默认）/ hamming / rect；rect 幅度最直接"
+                .to_string(),
+        );
+        lines.push(
+            "  --fft-detrend       去趋势 none / mean（默认）/ linear（适合带斜坡的信号）"
+                .to_string(),
+        );
+        lines.push("  --fft-peaks N       峰值列表长度（默认 5，0 表示不输出 peaks）".to_string());
+        lines.push(
+            "  采样栅格            非均匀时间轴按中位 dt 线性重采样，缺口会被插值桥接".to_string(),
+        );
+        lines.push(
+            "  输出字段            samples/paddedSamples/sampleRate/resolution/nyquist、"
+                .to_string(),
+        );
+        lines.push(
+            "                      dominantFrequency/dominantPeriod/dominantAmplitude、peaks[]"
+                .to_string(),
+        );
+        lines.push("  示例                --fft --fft-peaks 3 --fft-detrend linear".to_string());
+    }
     if !command.examples.is_empty() {
         lines.push(String::new());
         lines.push("EXAMPLES".to_string());

@@ -206,6 +206,8 @@ tsa read <file> --signal <name> [--logic <expr>] [--start s] [--end s] [--max-po
 
 ```
 tsa stats <file> --signal <name> [--logic <expr>] [--start s] [--end s]
+             [--fft] [--fft-window hann|hamming|rect]
+             [--fft-detrend none|mean|linear] [--fft-peaks N]
 ```
 
 ```json
@@ -216,6 +218,49 @@ tsa stats <file> --signal <name> [--logic <expr>] [--start s] [--end s]
 ```
 
 `missing` = 时间窗内样本数 − 实际参与计算的样本数（文件末尾缺样时为非 0）。
+
+### `--fft`
+
+`--fft` 在统计量之后追加 `fft` 对象（位于 `missing` 之后、`--absolute` 的
+`startIso/endIso` 之前）；不带 `--fft` 时输出与旧版逐字节一致。
+
+```json
+"fft":{"samples":10000,"paddedSamples":16384,"sampleInterval":0.001,"sampleRate":1000,
+  "duration":9.999,"resolution":0.06103515625,"nyquist":500,"window":"hann","detrend":"mean",
+  "resampled":false,"dominantFrequency":10.009765625,"dominantPeriod":0.09990243902439025,
+  "dominantAmplitude":2.0,"dominantPower":2.0,"totalPower":2.1,
+  "peaks":[{"frequency":10.009765625,"period":0.09990243902439025,"amplitude":2.0,
+    "power":2.0,"relativePower":0.9523809523809523,"bin":164}]}
+```
+
+| 选项 | 默认 | 说明 |
+| --- | --- | --- |
+| `--fft` | `false` | 计算单边幅度谱与主频 |
+| `--fft-window` | `hann` | `hann` / `hamming` / `rect`；幅度按窗函数相干增益归一化 |
+| `--fft-detrend` | `mean` | `none` / `mean` / `linear`；带斜坡的信号建议 `linear` |
+| `--fft-peaks` | `5` | 峰值列表长度；`0` 表示不输出 `peaks` |
+
+| 字段 | 说明 |
+| --- | --- |
+| `samples` | 均匀栅格样本数（非均匀时间轴会重采样） |
+| `paddedSamples` | 零填充后的 FFT 长度，不小于 `samples` 的 2 的幂 |
+| `sampleInterval` / `sampleRate` | 中位采样间隔（秒）与其倒数（Hz） |
+| `duration` | `(samples - 1) * sampleInterval` |
+| `resolution` / `nyquist` | `sampleRate / paddedSamples`、`sampleRate / 2` |
+| `window` / `detrend` | 实际使用的窗函数与去趋势方式 |
+| `resampled` | 时间轴非均匀、发生了线性重采样时为 `true` |
+| `dominantFrequency` / `dominantPeriod` | 不含直流的功率最大 bin 的频率与周期 |
+| `dominantAmplitude` / `dominantPower` | 该 bin 的归一化幅度与功率 |
+| `totalPower` | 单边功率谱（不含直流）的总功率 |
+| `peaks[]` | 单边谱局部极大值，按功率降序；含 `frequency/period/amplitude/power/relativePower/bin` |
+
+- 时间轴必须单调；非均匀时间轴按中位 `dt` 线性重采样，缺口用线性插值桥接。
+- 主频与峰值频率取 bin 中心，精度约 ±`resolution/2`。
+- 样本不足 4 个报 `E_EMPTY`（`details.kind="tooFewSamples"`）；时间轴非单调报
+  `E_PARSE`（`details.kind="nonMonotonic"`）；重采样栅格超过 2,000,000 点报
+  `E_USAGE`（`details.kind="tooManySamples"`）。
+- `--fft*` 是扩展选项：与 `--logic` 一样是 schema-hidden，不进入兼容命令的
+  `schema.commands`；用 `tsa stats --help` 查看。
 
 ## `detect`
 
