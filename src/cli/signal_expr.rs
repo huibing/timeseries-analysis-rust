@@ -619,7 +619,8 @@ fn validate_series(data: &SeriesData, text: &str, item: &ResolvedRef) -> Result<
 }
 
 /// 线性插值；区间外返回 NaN（不外推）。NaN 样本会传播为 NaN。
-fn align(source_t: &[f64], source_y: &[f64], grid: &[f64]) -> Vec<f64> {
+/// `write --align union` 也用它把多信号对齐到并集栅格。
+pub(crate) fn align(source_t: &[f64], source_y: &[f64], grid: &[f64]) -> Vec<f64> {
     let length = source_t.len().min(source_y.len());
     let mut out = vec![f64::NAN; grid.len()];
     for (index, value) in grid.iter().copied().enumerate() {

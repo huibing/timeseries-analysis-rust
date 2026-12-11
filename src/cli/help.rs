@@ -25,6 +25,12 @@ fn option_line(option: &OptionSpec) -> String {
         crate::cli::args::OptionType::Bool => String::new(),
         other => format!("<{}>", other.as_str()),
     };
+    // 可重复选项用 `<type>...` 表示，和 POSIX 习惯一致。
+    let ty = if option.repeatable && !ty.is_empty() {
+        format!("{ty}...")
+    } else {
+        ty
+    };
     let default = match option.default {
         Some(value) => format!(" (default: {})", value.to_display()),
         None => String::new(),

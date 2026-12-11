@@ -62,6 +62,8 @@ pub struct OptionSpec {
     pub description: &'static str,
     /// 为 true 时不进入 `schema` 输出：用于保持兼容命令的 schema 逐字节不变。
     pub schema_hidden: bool,
+    /// 为 true 时允许重复给出，值累积成数组（`RunContext::strs` 读取）。
+    pub repeatable: bool,
 }
 
 impl OptionSpec {
@@ -74,7 +76,14 @@ impl OptionSpec {
             default: None,
             description,
             schema_hidden: false,
+            repeatable: false,
         }
+    }
+
+    /// 允许重复给出：`-s a -s b` 累积成 `["a","b"]`，而不是报重复选项。
+    pub const fn repeatable(mut self) -> Self {
+        self.repeatable = true;
+        self
     }
 
     pub const fn alias(mut self, alias: &'static str) -> Self {
@@ -140,6 +149,15 @@ impl RunContext {
 
     pub fn num(&self, name: &str) -> Option<f64> {
         self.options.get(name).and_then(Value::as_f64)
+    }
+
+    /// 可重复选项的全部取值；单值选项返回 0 或 1 个元素。
+    pub fn strs(&self, name: &str) -> Vec<&str> {
+        match self.options.get(name) {
+            Some(Value::Arr(items)) => items.iter().filter_map(Value::as_str).collect(),
+            Some(Value::Str(text)) => vec![text.as_str()],
+            _ => Vec::new(),
+        }
     }
 
     pub fn flag(&self, name: &str) -> bool {
@@ -385,7 +403,7 @@ pub fn parse_args(argv: &[String], commands: &[CommandSpec]) -> Result<ParsedArg
                 }
             };
             let coerced = coerce(option, &value)?;
-            insert_option_value(&mut result, &name, coerced)?;
+            insert_option_value(&mut result, &name, coerced, option.repeatable)?;
             continue;
         }
 
@@ -415,7 +433,7 @@ pub fn parse_args(argv: &[String], commands: &[CommandSpec]) -> Result<ParsedArg
                 match value {
                     Some(value) => {
                         let coerced = coerce(option, &value)?;
-                        insert_option_value(&mut result, name, coerced)?;
+                        insert_option_value(&mut result, name, coerced, option.repeatable)?;
                     }
                     None => {
                         return Err(usage(format!("option \"-{alias}\" requires a value")));
@@ -463,7 +481,18 @@ fn insert_option_value(
     result: &mut HashMap<String, Value>,
     name: &str,
     value: Value,
+    repeatable: bool,
 ) -> Result<(), TsaError> {
+    if repeatable {
+        // 可重复选项累积成数组；默认值（非数组）被第一次显式给值替换。
+        match result.get_mut(name) {
+            Some(Value::Arr(items)) => items.push(value),
+            _ => {
+                result.insert(name.to_string(), Value::Arr(vec![value]));
+            }
+        }
+        return Ok(());
+    }
     if name == "signal" && result.contains_key("signal") {
         return Err(TsaError::new(
             ErrorCode::Usage,
@@ -546,6 +575,9 @@ pub fn option_schema(spec: &OptionSpec) -> Value {
             ),
         );
     }
+    if spec.repeatable {
+        map.insert("repeatable".to_string(), Value::Bool(true));
+    }
     map.insert("description".to_string(), Value::from(spec.description));
     Value::Obj(map)
 }
@@ -555,16 +587,32 @@ mod tests {
     use super::*;
 
     fn commands() -> Vec<CommandSpec> {
-        vec![CommandSpec {
-            name: "inspect",
-            summary: "summary",
-            usage: "inspect <file>",
-            args: vec![ArgSpec::required("file", "file")],
-            options: vec![OptionSpec::new("signals", OptionType::Bool, "signals")
-                .default(DefaultValue::Bool(false))],
-            examples: vec![],
-            run: |_| unreachable!(),
-        }]
+        vec![
+            CommandSpec {
+                name: "inspect",
+                summary: "summary",
+                usage: "inspect <file>",
+                args: vec![ArgSpec::required("file", "file")],
+                options: vec![OptionSpec::new("signals", OptionType::Bool, "signals")
+                    .default(DefaultValue::Bool(false))],
+                examples: vec![],
+                run: |_| unreachable!(),
+            },
+            CommandSpec {
+                name: "write",
+                summary: "summary",
+                usage: "write <file> <output>",
+                args: vec![
+                    ArgSpec::required("file", "file"),
+                    ArgSpec::required("output", "output"),
+                ],
+                options: vec![OptionSpec::new("signal", OptionType::Str, "signal")
+                    .alias("s")
+                    .repeatable()],
+                examples: vec![],
+                run: |_| unreachable!(),
+            },
+        ]
     }
 
     fn argv(items: &[&str]) -> Vec<String> {
@@ -606,5 +654,37 @@ mod tests {
     fn requires_positional_arguments() {
         let error = parse_args(&argv(&["inspect"]), &commands()).unwrap_err();
         assert!(error.message.contains("missing required argument"));
+    }
+
+    #[test]
+    fn repeatable_option_accumulates_values() {
+        let parsed = parse_args(
+            &argv(&["write", "a.mf4", "out.mf4", "-s", "A", "--signal", "B"]),
+            &commands(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.options.get("signal"),
+            Some(&Value::Arr(vec![Value::from("A"), Value::from("B")]))
+        );
+        let ctx = RunContext {
+            command: "write".to_string(),
+            positionals: parsed.positionals.clone(),
+            options: parsed.options.clone(),
+        };
+        assert_eq!(ctx.strs("signal"), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn non_repeatable_options_still_reject_duplicates() {
+        // inspect 的 --signals 是布尔选项（重复只是覆盖）；用 write 的重复检查路径覆盖单值选项。
+        let mut spec = commands();
+        spec[1].options[0].repeatable = false;
+        let error = parse_args(
+            &argv(&["write", "a.mf4", "out.mf4", "-s", "A", "-s", "B"]),
+            &spec,
+        )
+        .unwrap_err();
+        assert!(error.message.contains("more than once"));
     }
 }

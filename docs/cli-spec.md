@@ -23,6 +23,8 @@
 5. 枚举选项的非法值报 `E_USAGE`，`hint` 里列出合法值。
 6. `--signal` / `--logic` 各自只能出现一次；重复给出报 `E_USAGE`，`details.kind` 分别为
    `"duplicateSignal"` / `"duplicateLogic"`。两者互斥，同时给出报 `E_USAGE`。
+   例外：`write` 的 `--signal` 可重复（每个 `-s` 写一列，累积成数组；schema 里标 `"repeatable": true`），
+   `--logic` 仍然只能一次，且与 `--signal` 互斥。
 
 ## 全局选项
 
@@ -324,23 +326,32 @@ tsa schema
 ## `write`（Rust 扩展）
 
 ```
-tsa write <file> <output.mf4> [--signal <name|expression>] [--logic <expr>] [--start s] [--end s]
-          [--max-points 0] [--compression 0..9] [--group data] [--comment <text>]
+tsa write <file> <output.mf4> [--signal <name|expression>]... [--logic <expr>] [--start s] [--end s]
+          [--max-points 0] [--compression 0..9] [--align strict|union] [--group data] [--comment <text>]
 ```
 
 ```json
 {"file":{...},
  "output":{"path":"C:\\abs\\out.mf4","name":"out.mf4","format":"mdf4","formatVersion":"4.10",
-   "sizeBytes":98952,"group":"data","compression":6,"samples":10000,
-   "channels":[{"name":"VehicleSpeed","path":"group0.VehicleSpeed","unit":"km/h","samples":10000}]},
+   "sizeBytes":98952,"group":"data","compression":6,"aligned":false,"align":"strict","samples":10000,
+   "channels":[{"name":"VehicleSpeed","path":"group0.VehicleSpeed","unit":"km/h","samples":10000,
+     "interpolated":false}]},
  "range":{"start":0,"end":9.999},"decimated":false,"method":"none"}
 ```
 
 - 输出固定单 DG / 单 CG：`time`（f64，单位 s）为 master，其后是被写通道（f64）。
-- 无 `--signal` 时写「样本数最多的 group」内全部数值通道；多通道必须共享同一时间轴。
+- 无 `--signal` 时写「样本数最多的 group」内全部数值通道。
+- `--signal` 可重复：每个 `-s` 写一列，全部落在同一个 channel group；同一个通道（同一 path）
+  重复给出报 `E_USAGE`，`details = {kind:"duplicateSignal", signal, path}`。
+- 时间轴必须一致（SimpleWriter 只有一个 master）：默认 `--align strict`，不一致报 `E_PARSE`，
+  `details.kind="timeAxisMismatch"`（带 `signal` / `other` / `signalSamples` / `otherSamples`）。
+  `--align union` 取所有时间戳的并集（升序去重）做线性插值，超出某通道自身范围的点写 NaN，
+  输出 `output.aligned=true`，被插值的通道 `interpolated=true`；时间轴非有限/非单调报 `E_PARSE`，
+  并集超过 2,000,000 点报 `E_USAGE`。
 - `--max-points N` 用等间隔取样（保留首尾）并令 `method="stride"`。
 - `--signal` 是表达式时，通道名取表达式文本（超长截断到 200 字节），单位按表达式推断；
-  输出对象在 `method` 后追加 `expression`、`sources[]`、`grid`。
+  只有一个表达式时在 `method` 后追加 `expression`、`sources[]`、`grid`；多个表达式时改为
+  `expressions[]`（每项同 `{expression, sources, grid}`）。
 - `--logic` 是逻辑表达式时行为相同，并额外输出 `"logic": true`；通道名取逻辑表达式文本。
 - 生成的 MDF4 版本号 4.10，可被本工具与 TS 版直接读回。
 

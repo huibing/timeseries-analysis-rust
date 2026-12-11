@@ -1411,6 +1411,169 @@ fn write_requires_an_output_path() {
     assert_eq!(run.error_code(), "E_USAGE");
 }
 
+#[test]
+fn write_accepts_multiple_signals_into_one_file() {
+    let dir = temp_dir();
+    let target = dir.join("multi.mf4");
+    let run = tsa(&[
+        "write",
+        &fixture("uniform.mf4"),
+        &target.to_string_lossy(),
+        "-s",
+        "VehicleSpeed",
+        "-s",
+        "Torque",
+        "-s",
+        "CoolantTemp * 2",
+    ]);
+    assert_eq!(run.code, 0, "write failed: {}", run.stdout);
+    let payload = run.json();
+    assert_eq!(payload["data"]["output"]["aligned"], Value::Bool(false));
+    assert_eq!(payload["data"]["output"]["align"], "strict");
+    assert_eq!(payload["data"]["output"]["samples"], 10000);
+    let channels = payload["data"]["output"]["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 3);
+    assert_eq!(channels[0]["name"], "VehicleSpeed");
+    assert_eq!(channels[1]["name"], "Torque");
+    assert_eq!(channels[2]["name"], "CoolantTemp * 2");
+    assert!(channels
+        .iter()
+        .all(|channel| channel["interpolated"] == Value::Bool(false)));
+    // 只有一个表达式时元信息仍在顶层，保持旧输出。
+    assert_eq!(payload["data"]["expression"], "CoolantTemp * 2");
+
+    let inspect = tsa(&["inspect", &target.to_string_lossy()]);
+    assert_eq!(inspect.code, 0);
+    let payload = inspect.json();
+    assert_eq!(payload["data"]["counts"]["signals"], 3);
+    assert_eq!(payload["data"]["counts"]["samples"], 10000);
+
+    let names: Vec<&str> = payload["data"]["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["VehicleSpeed", "Torque", "CoolantTemp * 2"]);
+
+    let read = tsa(&[
+        "read",
+        &target.to_string_lossy(),
+        "-s",
+        "CoolantTemp * 2",
+        "--max-points",
+        "3",
+    ]);
+    assert_eq!(read.code, 0, "read back failed: {}", read.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_rejects_the_same_signal_twice() {
+    let dir = temp_dir();
+    let target = dir.join("dup.mf4");
+    let run = tsa(&[
+        "write",
+        &fixture("uniform.mf4"),
+        &target.to_string_lossy(),
+        "-s",
+        "Torque",
+        "-s",
+        "Torque",
+    ]);
+    assert_eq!(run.code, 2);
+    let payload = run.json();
+    assert_eq!(payload["error"]["code"], "E_USAGE");
+    assert_eq!(payload["error"]["details"]["kind"], "duplicateSignal");
+    assert!(!target.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_rejects_a_channel_named_like_the_master() {
+    let dir = temp_dir();
+    let target = dir.join("time.mf4");
+    let run = tsa(&[
+        "write",
+        &fixture("uniform.mf4"),
+        &target.to_string_lossy(),
+        "-s",
+        "time",
+        "-s",
+        "VehicleSpeed",
+    ]);
+    assert_eq!(run.code, 2);
+    assert_eq!(run.error_code(), "E_USAGE");
+    assert!(run.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("master time channel"));
+    assert!(!target.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_multiple_signals_needs_align_union_for_mixed_axes() {
+    let dir = temp_dir();
+    let target = dir.join("mixed.mf4");
+    let strict = tsa(&[
+        "write",
+        &fixture("multigroup.mf4"),
+        &target.to_string_lossy(),
+        "-s",
+        "fast",
+        "-s",
+        "slow",
+    ]);
+    assert_eq!(strict.code, 4);
+    let payload = strict.json();
+    assert_eq!(payload["error"]["code"], "E_PARSE");
+    assert_eq!(payload["error"]["details"]["kind"], "timeAxisMismatch");
+    assert!(!target.exists());
+
+    let union = tsa(&[
+        "write",
+        &fixture("multigroup.mf4"),
+        &target.to_string_lossy(),
+        "-s",
+        "fast",
+        "-s",
+        "slow",
+        "--align",
+        "union",
+    ]);
+    assert_eq!(union.code, 0, "write failed: {}", union.stdout);
+    let payload = union.json();
+    assert_eq!(payload["data"]["output"]["aligned"], Value::Bool(true));
+    assert_eq!(payload["data"]["output"]["align"], "union");
+    // 5000 个 fast 时间戳 + slow 的 10 个额外时间戳（4.91..4.9 之外的 4.91..4.999 已含在 fast 里）。
+    let samples = payload["data"]["output"]["samples"].as_u64().unwrap();
+    assert!(samples >= 5000, "samples {samples}");
+    let channels = payload["data"]["output"]["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 2);
+    assert!(channels
+        .iter()
+        .all(|channel| channel["interpolated"] == Value::Bool(true)));
+
+    // slow 在 4.9 之后没有样本，并集栅格上写 NaN，读回为 null。
+    let read = tsa(&[
+        "read",
+        &target.to_string_lossy(),
+        "-s",
+        "slow",
+        "--max-points",
+        "0",
+        "--method",
+        "none",
+    ]);
+    assert_eq!(read.code, 0, "read back failed: {}", read.stdout);
+    let payload = read.json();
+    let points = payload["data"]["points"].as_array().unwrap();
+    assert_eq!(points.first().unwrap()[1], 0.0);
+    assert!(points.iter().any(|point| point[1] == Value::Null));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------- 信号表达式
 
 #[test]

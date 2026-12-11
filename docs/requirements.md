@@ -73,6 +73,7 @@ stdout、stderr 与退出码。
 | 新增 `--logic` | 需求要求 IF/NOT/AND/OR 等逻辑表达式，并与 `--signal` 区分 | 仅 `describe/read/stats/detect/write` 多一个选项与 `LOGIC EXPRESSIONS` 帮助段；`--logic` 输出额外带 `logic: true`；`--signal` 行为不变；兼容命令的 `schema.commands` 逐字节不变（`--logic` 是 schema-hidden 扩展选项） |
 | 新增 `stats --fft*` | 需求要求 stats 增加 FFT 处理 | 仅 `stats` 多四个 schema-hidden 选项与 `FFT SPECTRUM` 帮助段；不带 `--fft` 时输出逐字节不变；`schema.commands` 的 usage/examples/options 均不变 |
 | 重复 `-s` 报 `E_USAGE` | 旧版静默采用最后一个，容易掩盖 agent 的意图错误 | 仅重复给出 `--signal` 时；`details.kind="duplicateSignal"`，hint 指引改写成一个表达式或分多次调用 |
+| `write --signal` 可重复 | 需要一条命令把多个信号写进同一个 MDF4（分多次 `write` 做不到） | 仅 `write`：`-s` 累积成数组（schema 标 `repeatable: true`），其余命令仍报 `duplicateSignal`；新增 `--align strict\|union` 处理时间轴不一致，输出新增 `aligned`/`align`/`channels[].interpolated` |
 | 带 `signal` 的命令帮助多 `SIGNAL EXPRESSIONS` 段 | 让 agent 在 `--help` 里直接看到表达式入口 | 仅 `describe/read/stats/detect/write` 的 `--help`；`tsa --help` 与 `schema` 的 `usage`/`examples` 不变 |
 | 新增 `--max-points` 的 `write` 语义（等间隔） | 多通道必须对齐 | 仅 `write` |
 | `schema --format table` 正常渲染 | TS 版此处抛 `TypeError: Cannot read properties of undefined (reading 'padEnd')`（`E_INTERNAL` / exit 1），属于 TS 版缺陷 | 仅该组合；parity 脚本列为已知差异 |

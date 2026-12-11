@@ -100,15 +100,18 @@ pub trait SeriesFile {
 ```rust
 let mut writer = SimpleWriter::new(path)
     .group_name("data")
-    .time_channel("time", "s")          // f64 master
-    .f64_channel("VehicleSpeed", "km/h")
+    .time_channel("time", "s")          // f64 master（整组唯一）
+    .f64_channel("VehicleSpeed", "km/h") // 可重复声明多个通道
+    .f64_channel("Torque", "Nm")
     .compression(6)                     // 0 = 不压缩，1..9 = DZ 级别
     .build()?;
-writer.write_record(&[t, y])?;          // 顺序与通道声明一致
+writer.write_record(&[t, y1, y2])?;      // 顺序与通道声明一致
 writer.finalize()?;
 ```
 
 - 输出固定单 data group / 单 channel group、版本 4.10、所有通道 f64。
+- 一个 CG 只有一个 master，所以 `--signal` 可重复时所有通道必须共享同一时间轴；
+  `--align union` 会取时间戳并集做线性插值（区间外 NaN），让不同采样率的信号也能落在一组里。
 - `--max-points` 用等间隔取样（保留首尾）保证多通道对齐。
 - 写出的文件可被 `mdf4` / `mdf4-rust` 适配器读回，数值逐位一致（集成测试覆盖）。
 

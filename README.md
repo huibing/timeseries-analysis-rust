@@ -163,6 +163,7 @@ tsa stats run.mf4 -s "=t"                          # 强制表达式（通道也
   或 `-s "=time"`。
 - 重复给 `-s` 会报 `E_USAGE`（`details.kind = "duplicateSignal"`），
   一个表达式可以引用任意多个信号；要多个独立输出请分别调用命令。
+  唯一例外是 `write`：它的 `-s` 可重复，用来把多个信号写进同一个 MDF4。
 
 ### 函数
 
@@ -299,6 +300,9 @@ tsa stats run.mf4 -s "=sin(2*pi*5*t)" --fft
 # 单信号 → MDF4（DZ 压缩级别 6）
 tsa write run.mf4 out.mf4 --signal VehicleSpeed --compression 6
 
+# 多信号 → 同一个 MDF4 的同一个 channel group（-s 可重复）
+tsa write run.mf4 out.mf4 -s VehicleSpeed -s Torque -s "CoolantTemp * 2"
+
 # CSV 全通道转换 + 等间隔抽稀到 500 点 + 自定义 group 名
 tsa write log.csv out.mf4 --max-points 500 --group converted
 
@@ -308,16 +312,24 @@ tsa write run.mf4 out.mf4 -s Torque --start 3 --end 4
 # 把表达式结果写成新通道（通道名就是表达式文本）
 tsa write run.mf4 out.mf4 -s "VehicleSpeed * 3.6"
 
+# 时间轴不一致的多信号：并集栅格 + 线性插值（区间外 NaN）
+tsa write run.mf4 out.mf4 -s fast -s slow --align union
+
 # 把逻辑表达式结果写成 0/1 通道
 tsa write run.mf4 out.mf4 -l "IF(VehicleSpeed > 60, 1, 0)"
 ```
 
 - 输出固定为单 data group / 单 channel group：`time`（f64 秒）在前，其后是被写通道（f64）。
-- 不给 `--signal` 时，写「样本数最多的 group」内全部数值通道；多通道必须共享同一时间轴
-  （同一 group 内天然满足），否则报 `E_PARSE` 并提示改用 `--signal`。
+- 不给 `--signal` 时，写「样本数最多的 group」内全部数值通道。
+- `--signal` 可重复：每个 `-s` 写一列，全部落在同一个 channel group；同一通道写两次报
+  `E_USAGE`（`details.kind="duplicateSignal"`）。
+- 时间轴必须一致（SimpleWriter 只有一个 master）：不一致默认 `--align strict` 报 `E_PARSE`
+  （`details.kind="timeAxisMismatch"`）；`--align union` 取所有时间戳的并集做线性插值，
+  超出某通道自身范围的点写 NaN，`output.aligned=true` 且该通道 `interpolated=true`。
 - `--max-points N` 用等间隔取样（保留首尾），保证多通道严格对齐；`method` 输出为 `stride`。
 - `--signal` 也可以是表达式：输出通道名取表达式文本（超长时截断到 200 字节），
-  单位按表达式推断，输出对象额外带 `expression` / `sources` / `grid`。
+  单位按表达式推断；只有一个表达式时输出对象额外带 `expression` / `sources` / `grid`，
+  多个表达式时改为 `expressions[]`。
 - 写完直接可以再读：`tsa write ... && tsa inspect out.mf4`，数值逐位一致（有集成测试覆盖）。
 
 ## 许可

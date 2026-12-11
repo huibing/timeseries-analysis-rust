@@ -58,6 +58,7 @@
 | 求过零点时间 | `tsa detect run.mf4 -s "sign(VehicleSpeed - mean(VehicleSpeed))" --detectors step --format ndjson` |
 | 导出窗口给外部工具 | `tsa read run.mf4 -s VehicleSpeed --start 3 --end 4 --format csv --out window.csv` |
 | 写/转换 MDF4 | `tsa write run.mf4 out.mf4 -s VehicleSpeed --compression 6` |
+| 多信号写进一个 MDF4 | `tsa write run.mf4 out.mf4 -s VehicleSpeed -s Torque -s CoolantTemp` |
 | 查表达式语法/函数 | `tsa expr` |
 | 查命令/参数/错误码 | `tsa schema` |
 | 查支持的格式和能力 | `tsa formats` |
@@ -208,6 +209,7 @@ tsa read  run.mf4 -l "IF(VehicleSpeed > 60, VehicleSpeed, 0)"
 ```powershell
 tsa read  run.mf4 -s VehicleSpeed --start 3 --end 4 --format csv --out window.csv
 tsa write run.mf4 out.mf4 -s VehicleSpeed --compression 6
+tsa write run.mf4 out.mf4 -s VehicleSpeed -s Torque -s "CoolantTemp * 2"
 ```
 
 ---
@@ -318,17 +320,30 @@ Agent 技巧：`--format ndjson` 每行一个事件，适合直接流式读取 `
 ### 4.8 `write`
 
 ```powershell
-tsa write run.mf4 out.mf4 [--signal <name|expr>] [--logic <expr>] `
+tsa write run.mf4 out.mf4 [--signal <name|expr>]... [--logic <expr>] `
   [--start s] [--end s] [--max-points 0] [--compression 0..9] `
-  [--group data] [--comment <text>]
+  [--align strict|union] [--group data] [--comment <text>]
 ```
 
 - 输出固定 MDF4 4.10，单 data group / 单 channel group；`time`（f64 秒）在前。
-- 无 `--signal` 时写「样本数最多的 group」内全部数值信号通道（`role=signal`）；多通道必须共享同一时间轴。
+- 无 `--signal` 时写「样本数最多的 group」内全部数值信号通道（`role=signal`）。
+- **`--signal` 可重复**：`-s A -s B -s "C*3.6"` 把多个通道写进同一个 MDF4（同一个 CG）；
+  同一通道重复给报 `E_USAGE`（`details.kind="duplicateSignal"`）。
+- 时间轴不一致（如不同 group 的不同采样率）默认 `--align strict` 报 `E_PARSE`
+  （`details.kind="timeAxisMismatch"`）；`--align union` 用时间戳并集 + 线性插值，
+  超出某信号自身范围的点为 NaN，`output.aligned=true`、该通道 `interpolated=true`。
 - `--max-points N` 用等间隔取样（保留首尾），`method="stride"`。
 - `--signal` 是表达式时，通道名取表达式文本（超长截断到 200 字节），单位按表达式推断。
 - `--logic` 同样写一个通道，并输出 `"logic": true`。
 - 输入可以是 MDF3；输出始终 MDF4。
+
+```powershell
+# 多个信号 → 一个文件
+tsa write run.mf4 out.mf4 -s VehicleSpeed -s Torque -s CoolantTemp
+tsa write run.mf4 out.mf4 -s VehicleSpeed -s "Torque / 10" --compression 6
+# 采样率不同 → 并集插值
+tsa write run.mf4 out.mf4 -s fast -s slow --align union
+```
 
 ### 4.9 `expr`
 
@@ -374,7 +389,8 @@ tsa schema
 - 名字含空格/运算符/保留字：用 `sig("Engine Speed")`、`sig('group1.slow')`。
 - PowerShell 下表达式里含双引号时，用单引号包住整个参数：`-s 'sig("Engine Speed") * 2'`。
 - 看起来只是普通名字的拼写错误，仍返回原来的 `E_SIGNAL_NOT_FOUND` 和候选。
-- 重复给 `-s` 报 `E_USAGE`，`details.kind="duplicateSignal"`。
+- 重复给 `-s` 报 `E_USAGE`，`details.kind="duplicateSignal"`（例外：`write` 的 `-s` 可重复，
+  用于把多个信号写进同一个 MDF4）。
 
 ### 5.3 表达式能力
 
@@ -638,7 +654,7 @@ tsa stats run.mf4 -s "=sin(2*pi*5*t)" --fft
 | `nonMonotonic` | 时间轴非单调 | 用原始 `--signal` 或先清洗 |
 | `tooComplex` | 表达式太大/嵌套太深 | 拆分表达式 |
 | `tooManySamples` | 栅格超过 2,000,000 | 缩小窗口 |
-| `duplicateSignal` | 重复 `-s` | 合并成一个表达式 |
+| `duplicateSignal` | 重复 `-s`（`write` 之外） | 合并成一个表达式，或用 `write -s A -s B` |
 | `duplicateLogic` | 重复 `-l` | 合并成一个逻辑表达式 |
 
 ---
